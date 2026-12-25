@@ -1,0 +1,560 @@
+"""Strict Pydantic v2 schemas for Panna Phase 1 & Phase 2 HTTP/WebSocket contracts."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import datetime, timezone
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+MAX_KEYTERMS = 50
+MAX_KEYTERM_LENGTH = 64
+MAX_ACTIVE_CHARACTERS = 8
+MAX_SUMMARY_LINES = 3
+MAX_RELATIONSHIP_WORDS = 3
+
+ExplanationLanguage = Literal[
+    "hi-IN",
+    "bn-IN",
+    "gu-IN",
+    "kn-IN",
+    "ml-IN",
+    "mr-IN",
+    "od-IN",
+    "pa-IN",
+    "ta-IN",
+    "te-IN",
+    "en-IN",
+]
+
+TargetLanguage = Literal[
+    "hi-IN",
+    "bn-IN",
+    "gu-IN",
+    "kn-IN",
+    "ml-IN",
+    "mr-IN",
+    "od-IN",
+    "pa-IN",
+    "ta-IN",
+    "te-IN",
+    "en-IN",
+    "unsupported",
+]
+
+IntentName = Literal[
+    "story",
+    "explain",
+    "change_language",
+    "who_is",
+    "fix_name",
+    "pause",
+    "resume",
+    "close",
+]
+
+AppStateName = Literal["READING", "PAUSED", "SPEAKING", "CONFIRM_CLOSE", "RECALL"]
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sanitize_keyterms(raw_terms: Iterable[str]) -> list[str]:
+    """Return unique non-empty keyterms capped at 50 items and 64 chars each."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_terms:
+        if not isinstance(raw, str):
+            continue
+        term = raw.strip()[:MAX_KEYTERM_LENGTH].strip()
+        if not term:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(term)
+        if len(cleaned) >= MAX_KEYTERMS:
+            break
+    return cleaned
+
+
+class HealthResponse(BaseModel):
+    """Response body for GET /api/health (never exposes secrets)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok"] = "ok"
+    has_api_key: bool
+    sarvam_stt_model: Literal["saaras:v4"] = "saaras:v4"
+    phase: Literal[1, 2, 3, 4] = 4
+
+
+class TranscriptEvent(BaseModel):
+    """Streaming transcript event sent over WS /ws/stt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["partial", "final"]
+    text: str
+    pause_ms: int = Field(ge=0)
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class StatusEvent(BaseModel):
+    """Connection status event sent over WS /ws/stt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["status"] = "status"
+    status: Literal["connected", "reconnecting", "error"]
+    message: str | None = None
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class ErrorEvent(BaseModel):
+    """Structured error event sent over WS /ws/stt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["error"] = "error"
+    code: str
+    message: str
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class KeytermsControl(BaseModel):
+    """Client control frame requesting a mid-session keyterm update."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["update_keyterms"]
+    keyterms: list[str]
+
+    @field_validator("keyterms", mode="before")
+    @classmethod
+    def _validate_and_sanitize_keyterms(cls, value: object) -> list[str]:
+        if not isinstance(value, list):
+            raise ValueError("keyterms must be a list of strings")
+        str_items = [item for item in value if isinstance(item, str)]
+        if len(str_items) != len(value):
+            raise ValueError("keyterms entries must be strings")
+        return sanitize_keyterms(str_items)
+
+
+class PingControl(BaseModel):
+    """Client keepalive frame."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["ping"]
+
+
+# ---------------- Phase 2: Intent Routing ----------------
+
+
+class IntentRequest(BaseModel):
+    """Request body for POST /api/intent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    current_sentence: str = Field(min_length=1, max_length=2000)
+    previous_two_sentences: list[str] = Field(default_factory=list, max_length=2)
+    pause_ms: int = Field(default=0, ge=0)
+    app_state: AppStateName = "READING"
+    known_characters: list[str] | None = Field(default=None, max_length=32)
+
+    @field_validator("current_sentence")
+    @classmethod
+    def _strip_current_sentence(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("current_sentence must not be empty")
+        return stripped
+
+    @field_validator("previous_two_sentences")
+    @classmethod
+    def _strip_previous_sentences(cls, value: list[str]) -> list[str]:
+        return [item.strip()[:2000] for item in value if isinstance(item, str) and item.strip()][-2:]
+
+
+class IntentResponse(BaseModel):
+    """Response body for POST /api/intent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    intent: IntentName
+    raw_intent: IntentName
+    confidence: float = Field(ge=0.0, le=1.0)
+    threshold: float = Field(ge=0.0, le=1.0)
+    used_fallback: bool
+    probabilities: dict[str, float]
+    target_language: TargetLanguage | None = None
+    target_language_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    target_character: str | None = None
+    target_character_id: str | None = None
+    target_character_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    panna_mentioned: bool = False
+
+
+# ---------------- Phase 2: Incremental Story Engine ----------------
+
+
+class StoryCharacter(BaseModel):
+    """One character circle inside the incremental story graph."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    canonical_name: str = Field(min_length=1, max_length=80)
+    aliases: list[str] = Field(default_factory=list)
+    uncertain: bool = False
+    short_bio: str = Field(default="", max_length=280)
+
+
+class StoryRelationship(BaseModel):
+    """Directed or undirected relationship edge with a 1-3 word label."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    source: str = Field(alias="from", min_length=1, max_length=64)
+    target: str = Field(alias="to", min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=64)
+
+
+class StoryGraph(BaseModel):
+    """Incremental story graph returned by Sarvam-105B endpoints."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    characters: list[StoryCharacter] = Field(default_factory=list)
+    relationships: list[StoryRelationship] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+    summary_lines: list[str] = Field(default_factory=list)
+
+
+class StoryParagraphRequest(BaseModel):
+    """Append a confirmed story line/paragraph to the session transcript."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=4000)
+    pause_ms: int = Field(default=0, ge=0)
+
+    @field_validator("text")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("text must not be empty")
+        return stripped
+
+
+class StoryLanguageRequest(BaseModel):
+    """Explicitly request changing the persistent explanation language for a session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    explanation_language: str = Field(min_length=1, max_length=64)
+
+
+class StoryLanguageResponse(BaseModel):
+    """Response body for POST /api/story/language (never mutates on unsupported requests)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    supported: bool
+    changed: bool
+    translated: bool = False
+    explanation_language: ExplanationLanguage
+    requested_language: str
+    polite_message: str | None = None
+    story_graph: StoryGraph
+    locked_name_overrides: dict[str, str]
+    keyterms: list[str]
+    recovered_from_error: bool = False
+    warning: str | None = None
+
+
+class StoryExplainRequest(BaseModel):
+    """Request body for POST /api/story/explain."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    new_text: str | None = Field(default=None, max_length=8000)
+    explanation_language: ExplanationLanguage | None = None
+    app_state: AppStateName = "READING"
+
+
+class StoryExplainResponse(BaseModel):
+    """Response body for POST /api/story/explain."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    explanation_language: ExplanationLanguage
+    story_graph: StoryGraph
+    locked_name_overrides: dict[str, str]
+    keyterms: list[str]
+    newly_processed_text: str
+    recovered_from_error: bool = False
+    warning: str | None = None
+
+
+class StoryWhoIsRequest(BaseModel):
+    """Request body for POST /api/story/who-is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    character: str = Field(min_length=1, max_length=120)
+    utterance: str | None = Field(default=None, max_length=1000)
+
+
+class StoryWhoIsResponse(BaseModel):
+    """Response body for POST /api/story/who-is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    character_id: str | None = None
+    canonical_name: str | None = None
+    found: bool
+    uncertain: bool = False
+    explanation: str
+    explanation_language: ExplanationLanguage
+
+
+class StoryFixNameRequest(BaseModel):
+    """Request body for POST /api/story/fix-name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    utterance: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("utterance")
+    @classmethod
+    def _strip_utterance(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("utterance must not be empty")
+        return stripped
+
+
+class StoryFixNameResponse(BaseModel):
+    """Response body for POST /api/story/fix-name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    old_name: str
+    corrected_name: str
+    story_graph: StoryGraph
+    locked_name_overrides: dict[str, str]
+    keyterms: list[str]
+    pushed_to_stt: bool
+
+
+class StoryStateResponse(BaseModel):
+    """Snapshot response for session paragraph/language helpers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    explanation_language: ExplanationLanguage
+    paragraph_count: int
+    story_graph: StoryGraph
+    locked_name_overrides: dict[str, str]
+    keyterms: list[str]
+
+
+# ---------------- Internal LLM Strict Output Schemas ----------------
+
+
+class LlmStoryPatch(BaseModel):
+    """Validated JSON structure returned by Sarvam-105B for incremental explain."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    characters: list[StoryCharacter] = Field(default_factory=list)
+    relationships: list[StoryRelationship] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+    summary_lines: list[str] = Field(default_factory=list)
+
+
+class LlmWhoIsResult(BaseModel):
+    """Validated JSON structure returned by Sarvam-105B for who-is."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    character_id: str | None = None
+    canonical_name: str | None = None
+    found: bool = False
+    uncertain: bool = False
+    explanation: str = Field(min_length=1, max_length=1200)
+
+
+class LlmFixNameResult(BaseModel):
+    """Validated JSON structure returned by Sarvam-105B for fix-name extraction."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    old_name: str = Field(min_length=1, max_length=80)
+    corrected_name: str = Field(min_length=1, max_length=80)
+
+
+class LlmTranslatedCharacter(BaseModel):
+    """Translated bio for one existing character ID (cannot rename locked IDs)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(min_length=1, max_length=64)
+    short_bio: str = Field(default="", max_length=280)
+
+
+class LlmTranslatedRelationship(BaseModel):
+    """Translated 1-3 word label for one existing relationship edge."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    source: str = Field(alias="from", min_length=1, max_length=64)
+    target: str = Field(alias="to", min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=64)
+
+
+class LlmTranslatedGraph(BaseModel):
+    """Strict JSON output from Sarvam-105B when redrawing an existing map in a new language."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    characters: list[LlmTranslatedCharacter] = Field(default_factory=list)
+    relationships: list[LlmTranslatedRelationship] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+    summary_lines: list[str] = Field(default_factory=list)
+
+
+# ---------------- Phase 4: Bulbul TTS, Close Confirmation & Recall ----------------
+
+
+class TtsRequest(BaseModel):
+    """Request body for POST /api/tts using bulbul:v4-flash."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=5000)
+    language_code: ExplanationLanguage = "hi-IN"
+    pace: float = Field(default=0.95, ge=0.5, le=2.0)
+
+    @field_validator("text")
+    @classmethod
+    def _strip_tts_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("text must not be empty")
+        return stripped
+
+
+class ConfirmCloseRequest(BaseModel):
+    """Request body for POST /api/intent/confirm-close."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    utterance: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("utterance")
+    @classmethod
+    def _strip_confirm_utterance(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("utterance must not be empty")
+        return stripped
+
+
+class ConfirmCloseResponse(BaseModel):
+    """Decision for whether the reader confirmed closing the book."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["yes", "no", "unclear"]
+    confidence: float = Field(ge=0.0, le=1.0)
+    explanation_language: ExplanationLanguage
+
+
+class RecallStartRequest(BaseModel):
+    """Request body for POST /api/story/recall/start."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+
+
+class RecallStartResponse(BaseModel):
+    """Three short spoiler-free recall questions strictly from read paragraphs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    explanation_language: ExplanationLanguage
+    has_story: bool
+    questions: list[str]
+    closing_message: str
+    recovered_from_error: bool = False
+
+
+class RecallFeedbackRequest(BaseModel):
+    """Request body for POST /api/story/recall/feedback."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    question: str = Field(min_length=1, max_length=600)
+    answer: str = Field(min_length=1, max_length=1200)
+    question_index: int = Field(ge=0, le=2)
+
+
+class RecallFeedbackResponse(BaseModel):
+    """Concise, warm 1-sentence spoken feedback for one recall answer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    explanation_language: ExplanationLanguage
+    question_index: int
+    feedback: str
+    is_last: bool
+    recovered_from_error: bool = False
+
+
+class StoryResetRequest(BaseModel):
+    """Request body for POST /api/story/reset when closing back to BookCover."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    keep_language: bool = True
+
+
+class LlmRecallQuestions(BaseModel):
+    """Validated JSON structure returned by Sarvam-105B for 3 recall questions."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    questions: list[str] = Field(default_factory=list)
+
+
+class LlmRecallFeedback(BaseModel):
+    """Validated JSON structure returned by Sarvam-105B for 1-sentence recall feedback."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    feedback: str = Field(min_length=1, max_length=400)

@@ -1,0 +1,26 @@
+/* Panna (पन्ना) — Design tokens from docs/DESIGN.md */
+
+:root {
+  --panna-paper: #faf5eb;
+  --panna-vignette: #f1e8d7;
+  --panna-cover: #2b2521;
+  --panna-cover-foil: #ede3d2;
+  --panna-ink: #1e1a16;
+  --panna-muted: #6a6157;
+  --panna-hairline: #d8cebe;
+  --panna-vermilion: #b54230;
+  --panna-evidence-wash: rgba(181, 66, 48, 0.14);
+  --panna-uncertain-ink: #8c7e70;
+  --panna-sleeping-dot: #7a7269;
+
+  --panna-font-serif: 'Literata', 'Noto Serif Devanagari', 'Noto Serif Bengali',
+    'Noto Serif Gujarati', 'Noto Serif Gurmukhi', 'Noto Serif Kannada',
+    'Noto Serif Malayalam', 'Noto Serif Oriya', 'Noto Serif Tamil',
+    'Noto Serif Telugu', Georgia, serif;
+
+  --panna-measure: 62ch;
+  --panna-line-height: 1.75;
+  --panna-body-size: clamp(1.125rem, 1rem + 0.45vw, 1.375rem);
+  --panna-fade-ms: 520ms;
+  --panna-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}

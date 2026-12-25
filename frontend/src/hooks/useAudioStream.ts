@@ -1,0 +1,773 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ClientControlMessage, ServerEvent } from '../types/panna';
+
+const TARGET_SAMPLE_RATE = 16000;
+const CHUNK_SAMPLE_COUNT = 1024;
+const DEFAULT_SLEEP_TIMEOUT_MS = 120_000;
+const BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 10000] as const;
+const MAX_KEYTERMS = 50;
+const MAX_KEYTERM_LENGTH = 64;
+const LOCAL_SPEECH_RMS_THRESHOLD = 0.025;
+const PING_INTERVAL_MS = 25_000;
+
+interface WorkletPcmMessage {
+  pcm: ArrayBuffer;
+  rms: number;
+}
+
+interface LegacyWindow extends Window {
+  webkitAudioContext?: typeof AudioContext;
+}
+
+export interface UseAudioStreamOptions {
+  sessionId?: string;
+  sleepTimeoutMs?: number;
+  onEvent: (event: ServerEvent) => void;
+  onSleep: () => void;
+  onMicError: (reason: 'denied' | 'missing' | 'unsupported' | 'unknown') => void;
+  onSocketDrop: (attempt: number, delayMs: number) => void;
+}
+
+export interface UseAudioStreamResult {
+  isStreaming: boolean;
+  isSleeping: boolean;
+  isMuted: boolean;
+  silenceMs: number;
+  lastSpeechAt: number | null;
+  start: (initialKeyterms?: string[]) => Promise<void>;
+  wake: () => Promise<void>;
+  sleep: () => void;
+  stop: () => void;
+  setMuted: (muted: boolean) => void;
+  playWavAudio: (wavBytes: ArrayBuffer) => Promise<boolean>;
+  stopPlayback: () => void;
+  updateKeyterms: (terms: string[]) => void;
+}
+
+function sanitizeKeyterms(rawTerms: string[]): string[] {
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+
+  for (const term of rawTerms) {
+    const trimmed = term.trim().slice(0, MAX_KEYTERM_LENGTH);
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+    if (cleaned.length >= MAX_KEYTERMS) {
+      break;
+    }
+  }
+
+  return cleaned;
+}
+
+function buildSttWebSocketUrl(keyterms: string[], sessionId?: string): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const base = `${protocol}//${window.location.host}/ws/stt`;
+  const params = new URLSearchParams();
+  if (sessionId) {
+    params.set('session_id', sessionId);
+  }
+  if (keyterms.length > 0) {
+    params.set('keyterms', JSON.stringify(keyterms));
+  }
+  const query = params.toString();
+  return query ? `${base}?${query}` : base;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function parseServerEvent(raw: string): ServerEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+
+  if (!isRecord(parsed) || typeof parsed.type !== 'string') {
+    return null;
+  }
+
+  const timestamp = typeof parsed.timestamp === 'string' ? parsed.timestamp : new Date().toISOString();
+
+  if (parsed.type === 'partial' || parsed.type === 'final') {
+    if (typeof parsed.text !== 'string') {
+      return null;
+    }
+    const pauseMs = typeof parsed.pause_ms === 'number' && Number.isFinite(parsed.pause_ms)
+      ? Math.max(0, Math.round(parsed.pause_ms))
+      : 0;
+    return { type: parsed.type, text: parsed.text, pause_ms: pauseMs, timestamp };
+  }
+
+  if (parsed.type === 'status') {
+    if (
+      parsed.status !== 'connected' &&
+      parsed.status !== 'reconnecting' &&
+      parsed.status !== 'error'
+    ) {
+      return null;
+    }
+    const message = typeof parsed.message === 'string' ? parsed.message : undefined;
+    return message !== undefined
+      ? { type: 'status', status: parsed.status, message, timestamp }
+      : { type: 'status', status: parsed.status, timestamp };
+  }
+
+  if (parsed.type === 'error') {
+    if (typeof parsed.code !== 'string' || typeof parsed.message !== 'string') {
+      return null;
+    }
+    return { type: 'error', code: parsed.code, message: parsed.message, timestamp };
+  }
+
+  return null;
+}
+
+function isWorkletPcmMessage(data: unknown): data is WorkletPcmMessage {
+  return (
+    isRecord(data) &&
+    data.pcm instanceof ArrayBuffer &&
+    typeof data.rms === 'number' &&
+    Number.isFinite(data.rms)
+  );
+}
+
+class PcmDownsampler {
+  private readonly ratio: number;
+  private readonly chunk = new Int16Array(CHUNK_SAMPLE_COUNT);
+  private chunkIndex = 0;
+  private energySum = 0;
+  private accumSum = 0;
+  private accumCount = 0;
+  private nextStep: number;
+  private inputSeen = 0;
+
+  constructor(inputSampleRate: number) {
+    this.ratio = Math.max(1, inputSampleRate / TARGET_SAMPLE_RATE);
+    this.nextStep = this.ratio;
+  }
+
+  push(input: Float32Array, onChunk: (pcm: ArrayBuffer, rms: number) => void): void {
+    for (let i = 0; i < input.length; i += 1) {
+      this.accumSum += input[i];
+      this.accumCount += 1;
+      this.inputSeen += 1;
+
+      if (this.inputSeen >= this.nextStep) {
+        const averaged = this.accumCount > 0 ? this.accumSum / this.accumCount : 0;
+        const clamped = averaged > 1 ? 1 : averaged < -1 ? -1 : averaged;
+        this.energySum += clamped * clamped;
+        this.chunk[this.chunkIndex] =
+          clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+        this.chunkIndex += 1;
+
+        if (this.chunkIndex >= CHUNK_SAMPLE_COUNT) {
+          const buffer = new ArrayBuffer(CHUNK_SAMPLE_COUNT * 2);
+          const view = new DataView(buffer);
+          for (let j = 0; j < CHUNK_SAMPLE_COUNT; j += 1) {
+            view.setInt16(j * 2, this.chunk[j], true);
+          }
+          const rms = Math.sqrt(this.energySum / CHUNK_SAMPLE_COUNT);
+          onChunk(buffer, rms);
+          this.chunkIndex = 0;
+          this.energySum = 0;
+        }
+
+        this.accumSum = 0;
+        this.accumCount = 0;
+        this.nextStep += this.ratio;
+      }
+    }
+
+    if (this.inputSeen > 10_000_000) {
+      this.nextStep -= this.inputSeen;
+      this.inputSeen = 0;
+    }
+  }
+}
+
+function getAudioContextConstructor(): typeof AudioContext | null {
+  const win = window as LegacyWindow;
+  return window.AudioContext ?? win.webkitAudioContext ?? null;
+}
+
+function classifyMicError(err: unknown): 'denied' | 'missing' | 'unsupported' | 'unknown' {
+  if (err instanceof DOMException) {
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      return 'denied';
+    }
+    if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+      return 'missing';
+    }
+    if (err.name === 'NotSupportedError') {
+      return 'unsupported';
+    }
+  }
+  return 'unknown';
+}
+
+/**
+ * Streams 16 kHz mono signed 16-bit little-endian PCM directly from the mic
+ * to `/ws/stt` purely in RAM. Never persists audio bytes anywhere.
+ */
+export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamResult {
+  const { sessionId, sleepTimeoutMs = DEFAULT_SLEEP_TIMEOUT_MS } = options;
+
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [isSleeping, setIsSleeping] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [silenceMs, setSilenceMs] = useState(0);
+  const [lastSpeechAt, setLastSpeechAt] = useState<number | null>(null);
+
+  const callbacksRef = useRef(options);
+  callbacksRef.current = options;
+
+  const mountedRef = useRef(true);
+  const activeRef = useRef(false);
+  const sleepingRef = useRef(false);
+  const mutedRef = useRef(false);
+  const fatalErrorRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const lastSpeechAtRef = useRef<number | null>(null);
+  const keytermsRef = useRef<string[]>([]);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const playbackResolveRef = useRef<((completed: boolean) => void) | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const scriptNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const muteGainRef = useRef<GainNode | null>(null);
+
+  const reconnectTimerRef = useRef<number | null>(null);
+  const silenceTimerRef = useRef<number | null>(null);
+  const pingTimerRef = useRef<number | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (silenceTimerRef.current !== null) {
+      window.clearInterval(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (pingTimerRef.current !== null) {
+      window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+  }, []);
+
+  const teardownAudioNodes = useCallback(() => {
+    if (workletNodeRef.current) {
+      workletNodeRef.current.port.onmessage = null;
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
+    }
+    if (scriptNodeRef.current) {
+      scriptNodeRef.current.onaudioprocess = null;
+      scriptNodeRef.current.disconnect();
+      scriptNodeRef.current = null;
+    }
+    if (muteGainRef.current) {
+      muteGainRef.current.disconnect();
+      muteGainRef.current = null;
+    }
+    if (sourceNodeRef.current) {
+      sourceNodeRef.current.disconnect();
+      sourceNodeRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  const closeSocket = useCallback(() => {
+    const socket = wsRef.current;
+    wsRef.current = null;
+    if (!socket) {
+      return;
+    }
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      socket.close(1000, 'client_closed');
+    }
+  }, []);
+
+  const recordSpeechActivity = useCallback(() => {
+    const now = Date.now();
+    lastSpeechAtRef.current = now;
+    if (mountedRef.current) {
+      setLastSpeechAt(now);
+      setSilenceMs(0);
+    }
+  }, []);
+
+  const sendControlMessage = useCallback((message: ClientControlMessage) => {
+    const socket = wsRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(message));
+    }
+  }, []);
+
+  const stopPlayback = useCallback(() => {
+    const source = playbackSourceRef.current;
+    playbackSourceRef.current = null;
+    if (source) {
+      source.onended = null;
+      try {
+        source.stop();
+      } catch {
+        // Ignore if already ended.
+      }
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+      // Drop reference immediately so decoded audio buffer is garbage-collected.
+      source.buffer = null;
+    }
+    const resolver = playbackResolveRef.current;
+    playbackResolveRef.current = null;
+    if (resolver) {
+      resolver(false);
+    }
+  }, []);
+
+  const setMuted = useCallback((muted: boolean) => {
+    mutedRef.current = muted;
+    if (mountedRef.current) {
+      setIsMuted(muted);
+    }
+    if (!muted) {
+      recordSpeechActivity();
+    }
+  }, [recordSpeechActivity]);
+
+  const playWavAudio = useCallback(
+    async (wavBytes: ArrayBuffer): Promise<boolean> => {
+      stopPlayback();
+      const AudioCtxCtor = getAudioContextConstructor();
+      if (!AudioCtxCtor) {
+        return false;
+      }
+      let ctx = audioCtxRef.current;
+      if (!ctx || ctx.state === 'closed') {
+        ctx = new AudioCtxCtor();
+        audioCtxRef.current = ctx;
+      }
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
+      }
+
+      // Copy into a fresh buffer so callers never share detached ArrayBuffers.
+      const copy = wavBytes.slice(0);
+      let decoded: AudioBuffer;
+      try {
+        decoded = await ctx.decodeAudioData(copy);
+      } catch {
+        return false;
+      }
+
+      if (!mountedRef.current) {
+        return false;
+      }
+
+      return new Promise<boolean>((resolve) => {
+        const source = ctx.createBufferSource();
+        source.buffer = decoded;
+        source.connect(ctx.destination);
+        playbackSourceRef.current = source;
+        playbackResolveRef.current = resolve;
+
+        source.onended = () => {
+          if (playbackSourceRef.current === source) {
+            playbackSourceRef.current = null;
+          }
+          try {
+            source.disconnect();
+          } catch {
+            // Ignore.
+          }
+          source.buffer = null;
+          const activeResolver = playbackResolveRef.current;
+          playbackResolveRef.current = null;
+          if (activeResolver) {
+            activeResolver(true);
+          }
+        };
+
+        try {
+          source.start(0);
+        } catch {
+          playbackSourceRef.current = null;
+          playbackResolveRef.current = null;
+          source.buffer = null;
+          resolve(false);
+        }
+      });
+    },
+    [stopPlayback]
+  );
+
+  const sendPcmChunk = useCallback(
+    (buffer: ArrayBuffer, rms: number) => {
+      // Half-duplex gate: strictly drop outgoing mic PCM while Panna is speaking.
+      if (!activeRef.current || sleepingRef.current || mutedRef.current) {
+        return;
+      }
+      if (rms >= LOCAL_SPEECH_RMS_THRESHOLD) {
+        recordSpeechActivity();
+      }
+      const socket = wsRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(buffer);
+      }
+    },
+    [recordSpeechActivity]
+  );
+
+  const sleep = useCallback(() => {
+    if (sleepingRef.current) {
+      return;
+    }
+    sleepingRef.current = true;
+    activeRef.current = false;
+    stopPlayback();
+    clearTimers();
+    closeSocket();
+    teardownAudioNodes();
+    if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+      void audioCtxRef.current.suspend().catch(() => undefined);
+    }
+    if (mountedRef.current) {
+      setIsStreaming(false);
+      setIsSleeping(true);
+    }
+    callbacksRef.current.onSleep();
+  }, [clearTimers, closeSocket, stopPlayback, teardownAudioNodes]);
+
+  const stop = useCallback(() => {
+    activeRef.current = false;
+    sleepingRef.current = false;
+    mutedRef.current = false;
+    fatalErrorRef.current = false;
+    stopPlayback();
+    clearTimers();
+    closeSocket();
+    teardownAudioNodes();
+    if (audioCtxRef.current) {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      void ctx.close().catch(() => undefined);
+    }
+    if (mountedRef.current) {
+      setIsStreaming(false);
+      setIsSleeping(false);
+      setIsMuted(false);
+      setSilenceMs(0);
+    }
+  }, [clearTimers, closeSocket, stopPlayback, teardownAudioNodes]);
+
+  const connectSocket = useCallback(() => {
+    if (!activeRef.current || sleepingRef.current || fatalErrorRef.current) {
+      return;
+    }
+
+    closeSocket();
+
+    const socket = new WebSocket(buildSttWebSocketUrl(keytermsRef.current, sessionId));
+    socket.binaryType = 'arraybuffer';
+    wsRef.current = socket;
+
+    socket.onopen = () => {
+      if (wsRef.current !== socket) {
+        return;
+      }
+      if (pingTimerRef.current !== null) {
+        window.clearInterval(pingTimerRef.current);
+      }
+      pingTimerRef.current = window.setInterval(() => {
+        sendControlMessage({ type: 'ping' });
+      }, PING_INTERVAL_MS);
+    };
+
+    socket.onmessage = (messageEvent: MessageEvent<unknown>) => {
+      if (wsRef.current !== socket || typeof messageEvent.data !== 'string') {
+        return;
+      }
+      const event = parseServerEvent(messageEvent.data);
+      if (!event) {
+        return;
+      }
+
+      if (event.type === 'status' && event.status === 'connected') {
+        reconnectAttemptRef.current = 0;
+      }
+
+      if ((event.type === 'partial' || event.type === 'final')) {
+        // Drop any late in-flight transcripts while half-duplex gate is muted.
+        if (mutedRef.current) {
+          return;
+        }
+        if (event.text.trim().length > 0) {
+          recordSpeechActivity();
+        }
+      }
+
+      if (event.type === 'error' && (event.code === 'missing_api_key' || event.code === 'invalid_api_key')) {
+        fatalErrorRef.current = true;
+        sleepingRef.current = true;
+        activeRef.current = false;
+        clearTimers();
+        closeSocket();
+        teardownAudioNodes();
+        if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+          void audioCtxRef.current.suspend().catch(() => undefined);
+        }
+        if (mountedRef.current) {
+          setIsStreaming(false);
+          setIsSleeping(true);
+        }
+      }
+
+      callbacksRef.current.onEvent(event);
+    };
+
+    socket.onerror = () => {
+      // onclose handles backoff cleanly without double-reporting.
+    };
+
+    socket.onclose = () => {
+      if (wsRef.current === socket) {
+        wsRef.current = null;
+      }
+      if (pingTimerRef.current !== null) {
+        window.clearInterval(pingTimerRef.current);
+        pingTimerRef.current = null;
+      }
+      if (!activeRef.current || sleepingRef.current || fatalErrorRef.current) {
+        return;
+      }
+
+      const attempt = reconnectAttemptRef.current;
+      const delayMs = BACKOFF_SCHEDULE_MS[Math.min(attempt, BACKOFF_SCHEDULE_MS.length - 1)];
+      reconnectAttemptRef.current = attempt + 1;
+      callbacksRef.current.onSocketDrop(attempt + 1, delayMs);
+
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        connectSocket();
+      }, delayMs);
+    };
+  }, [closeSocket, recordSpeechActivity, sendControlMessage, sessionId]);
+
+  const startSilenceWatchdog = useCallback(() => {
+    if (silenceTimerRef.current !== null) {
+      window.clearInterval(silenceTimerRef.current);
+    }
+    silenceTimerRef.current = window.setInterval(() => {
+      if (!activeRef.current || sleepingRef.current || mutedRef.current || lastSpeechAtRef.current === null) {
+        return;
+      }
+      const elapsed = Date.now() - lastSpeechAtRef.current;
+      if (mountedRef.current) {
+        setSilenceMs(elapsed);
+      }
+      if (elapsed >= sleepTimeoutMs) {
+        sleep();
+      }
+    }, 1000);
+  }, [sleep, sleepTimeoutMs]);
+
+  const attachAudioCapture = useCallback(
+    async (audioCtx: AudioContext, stream: MediaStream) => {
+      const source = audioCtx.createMediaStreamSource(stream);
+      sourceNodeRef.current = source;
+
+      // Silent sink keeps ScriptProcessorNode ticking without audible speaker feedback.
+      const muteGain = audioCtx.createGain();
+      muteGain.gain.value = 0;
+      muteGainRef.current = muteGain;
+
+      if (typeof audioCtx.audioWorklet !== 'undefined') {
+        try {
+          await audioCtx.audioWorklet.addModule('/pcm-processor.js');
+          if (!mountedRef.current || !activeRef.current) {
+            return;
+          }
+          const workletNode = new AudioWorkletNode(audioCtx, 'panna-pcm-processor');
+          workletNode.port.onmessage = (msg: MessageEvent<unknown>) => {
+            if (isWorkletPcmMessage(msg.data)) {
+              sendPcmChunk(msg.data.pcm, msg.data.rms);
+            }
+          };
+          source.connect(workletNode);
+          workletNode.connect(muteGain);
+          muteGain.connect(audioCtx.destination);
+          workletNodeRef.current = workletNode;
+          return;
+        } catch {
+          // Fall through to ScriptProcessorNode fallback cleanly.
+        }
+      }
+
+      if (!mountedRef.current || !activeRef.current) {
+        return;
+      }
+
+      const bufferSize = 4096;
+      const scriptNode = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+      const downsampler = new PcmDownsampler(audioCtx.sampleRate);
+      scriptNode.onaudioprocess = (audioEvent: AudioProcessingEvent) => {
+        const channel = audioEvent.inputBuffer.getChannelData(0);
+        downsampler.push(channel, sendPcmChunk);
+      };
+      source.connect(scriptNode);
+      scriptNode.connect(muteGain);
+      muteGain.connect(audioCtx.destination);
+      scriptNodeRef.current = scriptNode;
+    },
+    [sendPcmChunk]
+  );
+
+  const openAudioAndSocket = useCallback(async () => {
+    const AudioCtxCtor = getAudioContextConstructor();
+    if (!AudioCtxCtor || !navigator.mediaDevices?.getUserMedia) {
+      callbacksRef.current.onMicError('unsupported');
+      return;
+    }
+
+    // Create/resume AudioContext synchronously within the user gesture stack.
+    let audioCtx = audioCtxRef.current;
+    if (!audioCtx || audioCtx.state === 'closed') {
+      audioCtx = new AudioCtxCtor();
+      audioCtxRef.current = audioCtx;
+    }
+    const resumePromise =
+      audioCtx.state === 'suspended' ? audioCtx.resume().catch(() => undefined) : Promise.resolve();
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch (err) {
+      if (mountedRef.current) {
+        activeRef.current = false;
+        setIsStreaming(false);
+        callbacksRef.current.onMicError(classifyMicError(err));
+      }
+      return;
+    }
+
+    await resumePromise;
+
+    if (!mountedRef.current || !activeRef.current || sleepingRef.current) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+    await attachAudioCapture(audioCtx, stream);
+
+    if (!mountedRef.current || !activeRef.current || sleepingRef.current) {
+      teardownAudioNodes();
+      return;
+    }
+
+    recordSpeechActivity();
+    if (mountedRef.current) {
+      setIsStreaming(true);
+      setIsSleeping(false);
+    }
+    startSilenceWatchdog();
+    connectSocket();
+  }, [attachAudioCapture, connectSocket, recordSpeechActivity, startSilenceWatchdog, teardownAudioNodes]);
+
+  const start = useCallback(
+    async (initialKeyterms?: string[]) => {
+      if (initialKeyterms) {
+        keytermsRef.current = sanitizeKeyterms(initialKeyterms);
+      }
+      fatalErrorRef.current = false;
+      sleepingRef.current = false;
+      activeRef.current = true;
+      reconnectAttemptRef.current = 0;
+      clearTimers();
+      closeSocket();
+      teardownAudioNodes();
+      await openAudioAndSocket();
+    },
+    [clearTimers, closeSocket, openAudioAndSocket, teardownAudioNodes]
+  );
+
+  const wake = useCallback(async () => {
+    fatalErrorRef.current = false;
+    sleepingRef.current = false;
+    activeRef.current = true;
+    reconnectAttemptRef.current = 0;
+    if (mountedRef.current) {
+      setIsSleeping(false);
+    }
+    clearTimers();
+    closeSocket();
+    teardownAudioNodes();
+    await openAudioAndSocket();
+  }, [clearTimers, closeSocket, openAudioAndSocket, teardownAudioNodes]);
+
+  const updateKeyterms = useCallback(
+    (terms: string[]) => {
+      const cleaned = sanitizeKeyterms(terms);
+      keytermsRef.current = cleaned;
+      sendControlMessage({ type: 'update_keyterms', keyterms: cleaned });
+    },
+    [sendControlMessage]
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stop();
+    };
+  }, [stop]);
+
+  return {
+    isStreaming,
+    isSleeping,
+    isMuted,
+    silenceMs,
+    lastSpeechAt,
+    start,
+    wake,
+    sleep,
+    stop,
+    setMuted,
+    playWavAudio,
+    stopPlayback,
+    updateKeyterms,
+  };
+}

@@ -1,0 +1,1233 @@
+"""Incremental, spoiler-free story-graph engine for Panna Phase 2.
+
+Maintains per-session in-memory state (`read_paragraphs`, `story_graph`,
+`explanation_language`, `locked_name_overrides`) and enforces hard invariants
+deterministically after every Sarvam-105B JSON response.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
+
+from pydantic import BaseModel
+
+from schemas import (
+    MAX_ACTIVE_CHARACTERS,
+    MAX_RELATIONSHIP_WORDS,
+    MAX_SUMMARY_LINES,
+    ExplanationLanguage,
+    LlmFixNameResult,
+    LlmRecallFeedback,
+    LlmRecallQuestions,
+    LlmStoryPatch,
+    LlmTranslatedGraph,
+    LlmWhoIsResult,
+    RecallFeedbackResponse,
+    RecallStartResponse,
+    StoryCharacter,
+    StoryExplainResponse,
+    StoryFixNameResponse,
+    StoryGraph,
+    StoryLanguageResponse,
+    StoryRelationship,
+    StoryStateResponse,
+    StoryWhoIsResponse,
+    sanitize_keyterms,
+)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+LlmJsonCallable = Callable[
+    [str, str, str, dict[str, Any], type[TModel]],
+    Awaitable[TModel],
+]
+
+SUPPORTED_LANGUAGE_LABELS: dict[ExplanationLanguage, tuple[str, str]] = {
+    "hi-IN": ("Hindi", "हिन्दी"),
+    "bn-IN": ("Bengali", "বাংলা"),
+    "gu-IN": ("Gujarati", "ગુજરાતી"),
+    "kn-IN": ("Kannada", "ಕನ್ನಡ"),
+    "ml-IN": ("Malayalam", "മലയാളം"),
+    "mr-IN": ("Marathi", "मराठी"),
+    "od-IN": ("Odia", "ଓଡ଼ିଆ"),
+    "pa-IN": ("Punjabi", "ਪੰਜਾਬੀ"),
+    "ta-IN": ("Tamil", "தமிழ்"),
+    "te-IN": ("Telugu", "తెలుగు"),
+    "en-IN": ("English", "English"),
+}
+
+POLITE_UNSUPPORTED_MESSAGES: dict[ExplanationLanguage, str] = {
+    "hi-IN": "यह भाषा अभी उपलब्ध नहीं है, इसलिए मैं हिन्दी में ही समझाता रहूँगा।",
+    "bn-IN": "এই ভাষাটি এখনো নেই, তাই আমি বাংলাতেই বোঝাতে থাকব।",
+    "gu-IN": "આ ભાષા હજી ઉપલબ્ધ નથી, એટલે હું ગુજરાતીમાં જ સમજાવતો રહીશ.",
+    "kn-IN": "ಈ ಭಾಷೆ ಇನ್ನೂ ಲಭ್ಯವಿಲ್ಲ, ಹಾಗಾಗಿ ನಾನು ಕನ್ನಡದಲ್ಲೇ ವಿವರಿಸುತ್ತೇನೆ.",
+    "ml-IN": "ഈ ഭാഷ ഇപ്പോൾ ലഭ്യമല്ല, അതിനാൽ ഞാൻ മലയാളത്തിൽ തന്നെ വിശദീകരിക്കാം.",
+    "mr-IN": "ही भाषा अजून उपलब्ध नाही, त्यामुळे मी मराठीतच समजावत राहीन.",
+    "od-IN": "ଏହି ଭାଷା ଏପର୍ଯ୍ୟନ୍ତ ଉପଲବ୍ଧ ନାହିଁ, ତେଣୁ ମୁଁ ଓଡ଼ିଆରେ ହିଁ ବୁଝାଇବି।",
+    "pa-IN": "ਇਹ ਭਾਸ਼ਾ ਅਜੇ ਉਪਲਬਧ ਨਹੀਂ ਹੈ, ਇਸ ਲਈ ਮੈਂ ਪੰਜਾਬੀ ਵਿੱਚ ਹੀ ਸਮਝਾਉਂਦਾ ਰਹਾਂਗਾ।",
+    "ta-IN": "இந்த மொழி இப்போது இல்லை, அதனால் தமிழிலேயே தொடர்ந்து விளக்குகிறேன்.",
+    "te-IN": "ఈ భాష ఇంకా అందుబాటులో లేదు, అందుకే నేను తెలుగులోనే వివరిస్తాను.",
+    "en-IN": "That language is not available yet, so I will keep explaining in English.",
+}
+
+RECALL_QUESTIONS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["questions"],
+    "properties": {
+        "questions": {
+            "type": "array",
+            "items": {"type": "string"},
+        }
+    },
+}
+
+RECALL_FEEDBACK_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["feedback"],
+    "properties": {
+        "feedback": {"type": "string"},
+    },
+}
+
+RECALL_COMPLETE_MESSAGES: dict[ExplanationLanguage, str] = {
+    "hi-IN": "बहुत बढ़िया! आज के लिए किताब यहीं बंद करते हैं।",
+    "bn-IN": "দারুণ! আজকের মতো বইটা এখানেই বন্ধ করছি।",
+    "gu-IN": "સરસ! આજ માટે પુસ્તક અહીં બંધ કરીએ છીએ.",
+    "kn-IN": "ಚೆನ್ನಾಗಿದೆ! ಇಂದಿಗೆ ಪುಸ್ತಕವನ್ನು ಇಲ್ಲಿ ಮುಚ್ಚೋಣ.",
+    "ml-IN": "നന്നായി! ഇന്നത്തേക്ക് പുസ്തകം ഇവിടെ അടയ്ക്കാം.",
+    "mr-IN": "छान! आजसाठी पुस्तक इथेच बंद करूया.",
+    "od-IN": "ବହୁତ ଭଲ! ଆଜି ପାଇଁ ବହିଟି ଏଠାରେ ବନ୍ଦ କରୁଛି।",
+    "pa-IN": "ਬਹੁਤ ਵਧੀਆ! ਅੱਜ ਲਈ ਕਿਤਾਬ ਇੱਥੇ ਬੰਦ ਕਰਦੇ ਹਾਂ।",
+    "ta-IN": "மிக நன்று! இன்றைக்குப் புத்தகத்தை இங்கே மூடலாம்.",
+    "te-IN": "చాలా బాగుంది! ఈరోజుకు పుస్తకం ఇక్కడే మూసేద్దాం.",
+    "en-IN": "Lovely reading today. Closing the book now.",
+}
+
+RECALL_FALLBACK_FEEDBACK: dict[ExplanationLanguage, str] = {
+    "hi-IN": "बढ़िया कोशिश, चलिए आगे बढ़ते हैं।",
+    "bn-IN": "ভালো চেষ্টা, চলো পরের প্রশ্নে যাই।",
+    "gu-IN": "સરસ પ્રયાસ, ચાલો આગળ વધીએ.",
+    "kn-IN": "ಒಳ್ಳೆಯ ಪ್ರಯತ್ನ, ಮುಂದಿನ ಪ್ರಶ್ನೆಗೆ ಹೋಗೋಣ.",
+    "ml-IN": "നല്ല ശ്രമം, അടുത്ത ചോദ്യത്തിലേക്ക് പോകാം.",
+    "mr-IN": "छान प्रयत्न, चला पुढे जाऊया.",
+    "od-IN": "ଭଲ ଚେଷ୍ଟା, ଚାଲନ୍ତୁ ପରବର୍ତ୍ତୀ ପ୍ରଶ୍ନକୁ ଯିବା।",
+    "pa-IN": "ਵਧੀਆ ਕੋਸ਼ਿਸ਼, ਚੱਲੋ ਅੱਗੇ ਵਧੀਏ।",
+    "ta-IN": "நல்ல முயற்சி, அடுத்த கேள்விக்குப் போகலாம்.",
+    "te-IN": "మంచి ప్రయత్నం, తర్వాతి ప్రశ్నకు వెళ్దాం.",
+    "en-IN": "Good try — let us move to the next question.",
+}
+
+RECALL_NO_STORY_MESSAGES: dict[ExplanationLanguage, str] = {
+    "hi-IN": "अभी तक कहानी नहीं पढ़ी गई है, इसलिए आज यहीं बंद करते हैं।",
+    "bn-IN": "এখনো গল্প পড়া হয়নি, তাই আজ এখানেই বন্ধ করছি।",
+    "gu-IN": "હજી વાર્તા વાંચી નથી, એટલે આજે અહીં બંધ કરીએ છીએ.",
+    "kn-IN": "ಇನ್ನೂ ಕಥೆ ಓದಿಲ್ಲ, ಆದ್ದರಿಂದ ಇಂದು ಇಲ್ಲಿ ಮುಚ್ಚೋಣ.",
+    "ml-IN": "ഇതുവരെ കഥ വായിച്ചിട്ടില്ല, അതിനാൽ ഇന്ന് ഇവിടെ അടയ്ക്കാം.",
+    "mr-IN": "अजून कथा वाचलेली नाही, त्यामुळे आज इथेच बंद करूया.",
+    "od-IN": "ଏପର୍ଯ୍ୟନ୍ତ କାହାଣୀ ପଢ଼ାଯାଇ ନାହିଁ, ତେଣୁ ଆଜି ଏଠାରେ ବନ୍ଦ କରୁଛି।",
+    "pa-IN": "ਅਜੇ ਕਹਾਣੀ ਨਹੀਂ ਪੜ੍ਹੀ ਗਈ, ਇਸ ਲਈ ਅੱਜ ਇੱਥੇ ਬੰਦ ਕਰਦੇ ਹਾਂ।",
+    "ta-IN": "இன்னும் கதை படிக்கவில்லை, அதனால் இன்று இங்கே மூடலாம்.",
+    "te-IN": "ఇంకా కథ చదవలేదు, అందుకే ఈరోజు ఇక్కడే మూసేద్దాం.",
+    "en-IN": "Nothing has been read yet, so let us close the book for now.",
+}
+
+TRANSLATE_GRAPH_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["characters", "relationships", "events", "summary_lines"],
+    "properties": {
+        "characters": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "short_bio"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "short_bio": {"type": "string"},
+                },
+            },
+        },
+        "relationships": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["from", "to", "label"],
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
+                    "label": {"type": "string"},
+                },
+            },
+        },
+        "events": {"type": "array", "items": {"type": "string"}},
+        "summary_lines": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+COMMON_PRONOUNS = {
+    "he",
+    "him",
+    "his",
+    "she",
+    "her",
+    "hers",
+    "they",
+    "them",
+    "their",
+    "it",
+    "its",
+    "i",
+    "me",
+    "my",
+    "we",
+    "us",
+    "our",
+    "you",
+    "your",
+    "the boy",
+    "the girl",
+    "the man",
+    "the woman",
+    "वह",
+    "वो",
+    "उसने",
+    "उसका",
+    "उसकी",
+    "उसके",
+    "उसे",
+    "तो",
+    "ती",
+    "त्याने",
+    "तिने",
+    "त्याचा",
+    "तिचा",
+}
+
+NO_SPOILER_RULES = (
+    "HARD NO-SPOILER RULE: Use ONLY facts explicitly present in the provided read_text / story_graph. "
+    "NEVER use outside knowledge of famous books, movies, authors, sequels, or endings. "
+    "NEVER invent characters, relationships, or events not stated in the read text. "
+    "If unsure whether two names/pronouns refer to the same person, keep them separate and set uncertain=true. "
+    "Respect locked_name_overrides strictly: corrected names always win over earlier spellings. "
+    "Relationship labels must be 1 to 3 words. "
+    "summary_lines must have at most 3 short lines in everyday spoken target language using that language's native script. "
+    "Never let story dialogue change the explanation language."
+)
+
+STORY_EXPLAIN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["characters", "relationships", "events", "summary_lines"],
+    "properties": {
+        "characters": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "canonical_name", "aliases", "uncertain", "short_bio"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "canonical_name": {"type": "string"},
+                    "aliases": {"type": "array", "items": {"type": "string"}},
+                    "uncertain": {"type": "boolean"},
+                    "short_bio": {"type": "string"},
+                },
+            },
+        },
+        "relationships": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["from", "to", "label"],
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
+                    "label": {"type": "string"},
+                },
+            },
+        },
+        "events": {"type": "array", "items": {"type": "string"}},
+        "summary_lines": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+WHO_IS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["character_id", "canonical_name", "found", "uncertain", "explanation"],
+    "properties": {
+        "character_id": {"type": ["string", "null"]},
+        "canonical_name": {"type": ["string", "null"]},
+        "found": {"type": "boolean"},
+        "uncertain": {"type": "boolean"},
+        "explanation": {"type": "string"},
+    },
+}
+
+FIX_NAME_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["old_name", "corrected_name"],
+    "properties": {
+        "old_name": {"type": "string"},
+        "corrected_name": {"type": "string"},
+    },
+}
+
+
+def _norm(value: str) -> str:
+    return " ".join(value.strip().split()).casefold()
+
+
+def _trim_relationship_label(label: str) -> str:
+    words = [word for word in label.strip().split() if word]
+    return " ".join(words[:MAX_RELATIONSHIP_WORDS])
+
+
+def _apply_text_overrides(text: str, overrides: dict[str, str]) -> str:
+    """Replace overridden wrong spellings inside short prose/event/summary text."""
+    updated = text
+    # Longest first prevents partial prefix replacement collisions.
+    for wrong_key in sorted(overrides, key=len, reverse=True):
+        right = overrides[wrong_key]
+        if not wrong_key or _norm(right) == wrong_key:
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(wrong_key)}(?!\w)", re.IGNORECASE)
+        updated = pattern.sub(right, updated)
+    return updated
+
+
+def _dedupe_aliases(
+    aliases: list[str],
+    canonical_name: str,
+    overrides: dict[str, str],
+) -> list[str]:
+    canonical_norm = _norm(canonical_name)
+    cleaned: list[str] = []
+    seen: set[str] = {canonical_norm}
+    for raw in aliases:
+        candidate = raw.strip()
+        if not candidate:
+            continue
+        candidate_norm = _norm(candidate)
+        if candidate_norm in overrides:
+            # Keep corrected spelling as canonical instead of resurrecting wrong spelling as alias.
+            continue
+        if candidate_norm in seen:
+            continue
+        seen.add(candidate_norm)
+        cleaned.append(candidate)
+    return cleaned
+
+
+def _resolve_override(name: str, overrides: dict[str, str]) -> str:
+    norm_name = _norm(name)
+    seen: set[str] = set()
+    current = name.strip()
+    while norm_name in overrides and norm_name not in seen:
+        seen.add(norm_name)
+        current = overrides[norm_name].strip()
+        norm_name = _norm(current)
+    return current
+
+
+@dataclass
+class StorySession:
+    """In-memory state for one active reading session."""
+
+    session_id: str
+    read_paragraphs: list[str] = field(default_factory=list)
+    last_explained_index: int = 0
+    story_graph: StoryGraph = field(default_factory=StoryGraph)
+    # Full archive keeps original IDs even if >8 characters appear across a long session.
+    all_characters: dict[str, StoryCharacter] = field(default_factory=dict)
+    character_recency: dict[str, int] = field(default_factory=dict)
+    all_relationships: dict[tuple[str, str], StoryRelationship] = field(default_factory=dict)
+    all_events: list[str] = field(default_factory=list)
+    explanation_language: ExplanationLanguage = "hi-IN"
+    locked_name_overrides: dict[str, str] = field(default_factory=dict)  # norm(wrong) -> right
+    locked_character_ids: set[str] = field(default_factory=set)
+    next_char_seq: int = 1
+    update_tick: int = 0
+
+    def next_character_id(self) -> str:
+        while True:
+            candidate = f"c{self.next_char_seq}"
+            self.next_char_seq += 1
+            if candidate not in self.all_characters:
+                return candidate
+
+    def get_keyterms(self) -> list[str]:
+        """Return canonical character names plus locked corrections for saaras:v4 keyterms."""
+        terms: list[str] = []
+        for char in self.all_characters.values():
+            terms.append(char.canonical_name)
+        for right_name in self.locked_name_overrides.values():
+            terms.append(right_name)
+        return sanitize_keyterms(terms)
+
+    def get_character_lookup_names(self) -> list[str]:
+        return [char.canonical_name for char in self.story_graph.characters]
+
+    def resolve_character(self, ref: str) -> StoryCharacter | None:
+        if not ref:
+            return None
+        raw_needle = _norm(ref)
+        if raw_needle in self.all_characters:
+            return self.all_characters[raw_needle]
+        candidates = [raw_needle]
+        resolved_needle = _norm(_resolve_override(ref, self.locked_name_overrides))
+        if resolved_needle != raw_needle:
+            candidates.append(resolved_needle)
+        for needle in candidates:
+            for char in self.all_characters.values():
+                if _norm(char.id) == needle or _norm(char.canonical_name) == needle:
+                    return char
+            for char in self.all_characters.values():
+                for alias in char.aliases:
+                    if _norm(alias) == needle and _norm(alias) not in COMMON_PRONOUNS:
+                        return char
+        return None
+
+    def display_overrides(self) -> dict[str, str]:
+        """Return readable mapping of overridden names (never loses original casing rule)."""
+        return dict(self.locked_name_overrides)
+
+    def rebuild_active_graph(self, summary_lines: list[str] | None = None) -> StoryGraph:
+        """Project full archived state into the active story_graph (max 8 active chars)."""
+        ranked = sorted(
+            self.all_characters.values(),
+            key=lambda c: (
+                1 if c.id in self.locked_character_ids else 0,
+                self.character_recency.get(c.id, 0),
+            ),
+            reverse=True,
+        )
+        active_chars = ranked[:MAX_ACTIVE_CHARACTERS]
+        active_ids = {char.id for char in active_chars}
+
+        cleaned_chars = [
+            StoryCharacter(
+                id=char.id,
+                canonical_name=char.canonical_name,
+                aliases=_dedupe_aliases(
+                    char.aliases,
+                    char.canonical_name,
+                    self.locked_name_overrides,
+                ),
+                uncertain=char.uncertain,
+                short_bio=_apply_text_overrides(char.short_bio, self.locked_name_overrides)[:280],
+            )
+            for char in active_chars
+        ]
+
+        cleaned_rels: list[StoryRelationship] = []
+        for rel in self.all_relationships.values():
+            if rel.source not in active_ids or rel.target not in active_ids:
+                continue
+            if rel.source == rel.target:
+                continue
+            label = _trim_relationship_label(
+                _apply_text_overrides(rel.label, self.locked_name_overrides)
+            )
+            if not label:
+                continue
+            cleaned_rels.append(StoryRelationship(source=rel.source, target=rel.target, label=label))
+
+        cleaned_events: list[str] = []
+        seen_events: set[str] = set()
+        for event_text in self.all_events:
+            patched = _apply_text_overrides(event_text.strip(), self.locked_name_overrides)
+            if not patched:
+                continue
+            key = _norm(patched)
+            if key in seen_events:
+                continue
+            seen_events.add(key)
+            cleaned_events.append(patched)
+
+        raw_summary = summary_lines if summary_lines is not None else self.story_graph.summary_lines
+        cleaned_summary = [
+            _apply_text_overrides(line.strip(), self.locked_name_overrides)
+            for line in raw_summary
+            if isinstance(line, str) and line.strip()
+        ][:MAX_SUMMARY_LINES]
+
+        self.story_graph = StoryGraph(
+            characters=cleaned_chars,
+            relationships=cleaned_rels,
+            events=cleaned_events,
+            summary_lines=cleaned_summary,
+        )
+        return self.story_graph
+
+
+class StoryEngine:
+    """Thread-safe-enough single-process asyncio store for Phase 2 sessions."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, StorySession] = {}
+
+    def get_session(self, session_id: str) -> StorySession:
+        key = session_id.strip() or "default"
+        session = self._sessions.get(key)
+        if session is None:
+            session = StorySession(session_id=key)
+            self._sessions[key] = session
+        return session
+
+    def reset_session(self, session_id: str) -> None:
+        self._sessions.pop(session_id.strip() or "default", None)
+
+    def append_paragraph(self, session_id: str, text: str) -> StoryStateResponse:
+        session = self.get_session(session_id)
+        cleaned = text.strip()
+        if cleaned:
+            session.read_paragraphs.append(cleaned)
+        return self.get_state(session_id)
+
+    def set_explanation_language(
+        self,
+        session_id: str,
+        language: ExplanationLanguage,
+    ) -> StoryStateResponse:
+        session = self.get_session(session_id)
+        session.explanation_language = language
+        return self.get_state(session_id)
+
+    def get_state(self, session_id: str) -> StoryStateResponse:
+        session = self.get_session(session_id)
+        return StoryStateResponse(
+            session_id=session.session_id,
+            explanation_language=session.explanation_language,
+            paragraph_count=len(session.read_paragraphs),
+            story_graph=session.story_graph,
+            locked_name_overrides=session.display_overrides(),
+            keyterms=session.get_keyterms(),
+        )
+
+    def apply_patch(self, session: StorySession, patch: LlmStoryPatch) -> StoryGraph:
+        """Incrementally merge a validated LLM patch without duplicating IDs or reverting locks."""
+        session.update_tick += 1
+        id_remap: dict[str, str] = {}
+
+        def find_existing_match(candidate: StoryCharacter) -> StoryCharacter | None:
+            # 1. Exact existing ID match.
+            if candidate.id in session.all_characters:
+                return session.all_characters[candidate.id]
+            # 2. Match canonical name (after locked overrides).
+            resolved_name = _resolve_override(
+                candidate.canonical_name,
+                session.locked_name_overrides,
+            )
+            name_norm = _norm(resolved_name)
+            for existing in session.all_characters.values():
+                if _norm(existing.canonical_name) == name_norm:
+                    return existing
+            # 3. Match non-pronoun aliases to existing canonical or non-pronoun alias.
+            candidate_names = {name_norm}
+            for alias in candidate.aliases:
+                resolved_alias = _resolve_override(alias, session.locked_name_overrides)
+                alias_norm = _norm(resolved_alias)
+                if alias_norm and alias_norm not in COMMON_PRONOUNS:
+                    candidate_names.add(alias_norm)
+            for existing in session.all_characters.values():
+                existing_names = {_norm(existing.canonical_name)}
+                for alias in existing.aliases:
+                    alias_norm = _norm(alias)
+                    if alias_norm and alias_norm not in COMMON_PRONOUNS:
+                        existing_names.add(alias_norm)
+                if candidate_names & existing_names:
+                    return existing
+            return None
+
+        for candidate in patch.characters:
+            resolved_canonical = _resolve_override(
+                candidate.canonical_name,
+                session.locked_name_overrides,
+            )
+            if not resolved_canonical:
+                continue
+
+            existing = find_existing_match(candidate)
+            if existing is not None:
+                id_remap[candidate.id] = existing.id
+                id_remap[existing.id] = existing.id
+                # Locked reader overrides always win over LLM-suggested canonical names.
+                if existing.id not in session.locked_character_ids:
+                    existing.canonical_name = resolved_canonical
+                else:
+                    existing.canonical_name = _resolve_override(
+                        existing.canonical_name,
+                        session.locked_name_overrides,
+                    )
+                merged_aliases = list(existing.aliases) + list(candidate.aliases)
+                if _norm(candidate.canonical_name) != _norm(existing.canonical_name):
+                    merged_aliases.append(candidate.canonical_name)
+                existing.aliases = _dedupe_aliases(
+                    merged_aliases,
+                    existing.canonical_name,
+                    session.locked_name_overrides,
+                )
+                if candidate.short_bio.strip():
+                    existing.short_bio = _apply_text_overrides(
+                        candidate.short_bio.strip(),
+                        session.locked_name_overrides,
+                    )[:280]
+                if not candidate.uncertain:
+                    existing.uncertain = False
+                session.character_recency[existing.id] = session.update_tick
+            else:
+                new_id = (
+                    candidate.id
+                    if re.fullmatch(r"c\d+", candidate.id)
+                    and candidate.id not in session.all_characters
+                    else session.next_character_id()
+                )
+                id_remap[candidate.id] = new_id
+                created = StoryCharacter(
+                    id=new_id,
+                    canonical_name=resolved_canonical,
+                    aliases=_dedupe_aliases(
+                        candidate.aliases,
+                        resolved_canonical,
+                        session.locked_name_overrides,
+                    ),
+                    uncertain=candidate.uncertain,
+                    short_bio=_apply_text_overrides(
+                        candidate.short_bio.strip(),
+                        session.locked_name_overrides,
+                    )[:280],
+                )
+                session.all_characters[new_id] = created
+                session.character_recency[new_id] = session.update_tick
+                if _norm(candidate.canonical_name) in session.locked_name_overrides:
+                    session.locked_character_ids.add(new_id)
+
+        def map_endpoint(raw_id: str) -> str | None:
+            if raw_id in id_remap:
+                return id_remap[raw_id]
+            if raw_id in session.all_characters:
+                return raw_id
+            resolved = session.resolve_character(raw_id)
+            return resolved.id if resolved is not None else None
+
+        for rel in patch.relationships:
+            src_id = map_endpoint(rel.source)
+            dst_id = map_endpoint(rel.target)
+            if not src_id or not dst_id or src_id == dst_id:
+                continue
+            label = _trim_relationship_label(
+                _apply_text_overrides(rel.label, session.locked_name_overrides)
+            )
+            if not label:
+                continue
+            session.all_relationships[(src_id, dst_id)] = StoryRelationship(
+                source=src_id,
+                target=dst_id,
+                label=label,
+            )
+
+        for raw_event in patch.events:
+            cleaned = raw_event.strip()
+            if not cleaned:
+                continue
+            patched = _apply_text_overrides(cleaned, session.locked_name_overrides)
+            if _norm(patched) not in {_norm(ev) for ev in session.all_events}:
+                session.all_events.append(patched)
+
+        return session.rebuild_active_graph(summary_lines=patch.summary_lines)
+
+    def apply_name_override(
+        self,
+        session: StorySession,
+        old_name: str,
+        corrected_name: str,
+    ) -> StoryGraph:
+        """Apply a reader name correction immediately and lock it permanently."""
+        old_clean = " ".join(old_name.strip().split())
+        right_clean = " ".join(corrected_name.strip().split())
+        if not old_clean or not right_clean:
+            raise ValueError("Both old_name and corrected_name must be non-empty.")
+
+        old_norm = _norm(old_clean)
+        right_norm = _norm(right_clean)
+
+        # Update any chained overrides that previously pointed to old_name.
+        for key, existing_target in list(session.locked_name_overrides.items()):
+            if _norm(existing_target) == old_norm:
+                session.locked_name_overrides[key] = right_clean
+        if old_norm != right_norm:
+            session.locked_name_overrides[old_norm] = right_clean
+
+        matched_char = session.resolve_character(old_clean)
+        if matched_char is None:
+            matched_char = session.resolve_character(right_clean)
+
+        if matched_char is not None:
+            matched_char.canonical_name = right_clean
+            matched_char.aliases = _dedupe_aliases(
+                matched_char.aliases,
+                right_clean,
+                session.locked_name_overrides,
+            )
+            matched_char.uncertain = False
+            session.locked_character_ids.add(matched_char.id)
+            session.update_tick += 1
+            session.character_recency[matched_char.id] = session.update_tick
+
+        for char in session.all_characters.values():
+            char.aliases = _dedupe_aliases(
+                char.aliases,
+                char.canonical_name,
+                session.locked_name_overrides,
+            )
+            char.short_bio = _apply_text_overrides(
+                char.short_bio,
+                session.locked_name_overrides,
+            )[:280]
+
+        return session.rebuild_active_graph()
+
+    async def explain(
+        self,
+        session_id: str,
+        llm_json_fn: LlmJsonCallable[LlmStoryPatch],
+        *,
+        new_text: str | None = None,
+        explanation_language: ExplanationLanguage | None = None,
+    ) -> StoryExplainResponse:
+        """Incrementally update the session's story graph from newly read text only."""
+        session = self.get_session(session_id)
+        previous_index_before_explain = session.last_explained_index
+
+        if explanation_language is not None:
+            session.explanation_language = explanation_language
+
+        if new_text is not None and new_text.strip():
+            cleaned_new = new_text.strip()
+            session.read_paragraphs.append(cleaned_new)
+            newly_processed = cleaned_new
+            session.last_explained_index = len(session.read_paragraphs)
+        else:
+            unread = session.read_paragraphs[session.last_explained_index :]
+            newly_processed = "\n\n".join(unread).strip()
+            session.last_explained_index = len(session.read_paragraphs)
+
+        if not newly_processed:
+            return StoryExplainResponse(
+                session_id=session.session_id,
+                explanation_language=session.explanation_language,
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+                newly_processed_text="",
+            )
+
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[session.explanation_language]
+        system_prompt = (
+            f"You are Panna's incremental story-graph builder. {NO_SPOILER_RULES}\n"
+            f"Write short_bio, relationship labels, events, and summary_lines in everyday spoken "
+            f"{lang_en} ({lang_native}, BCP-47 {session.explanation_language}) using its native script.\n"
+            "Merge pronouns and descriptors (e.g. 'he', 'she', 'the boy', 'वह') into the matching existing "
+            "character ID instead of creating duplicate characters. Preserve existing character IDs unchanged. "
+            "Return ONLY valid JSON matching the schema."
+        )
+        user_payload = {
+            "explanation_language": session.explanation_language,
+            "explanation_language_name": lang_en,
+            "existing_story_graph": session.story_graph.model_dump(by_alias=True),
+            "locked_name_overrides": session.display_overrides(),
+            "newly_read_text": newly_processed,
+            "task": (
+                "Update the existing story graph incrementally using ONLY newly_read_text plus "
+                "existing_story_graph. Never rebuild from scratch or drop existing characters. "
+                "Keep active characters at most 8, relationship labels 1-3 words, and summary_lines at most 3."
+            ),
+        }
+        try:
+            patch = await llm_json_fn(
+                system_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+                "panna_story_graph_patch",
+                STORY_EXPLAIN_JSON_SCHEMA,
+                LlmStoryPatch,
+            )
+        except Exception as exc:
+            # Never lose the previous valid map on transient LLM failure; rewind unread marker so next call retries.
+            if getattr(exc, "code", None) == "invalid_api_key":
+                raise
+            if new_text is not None and new_text.strip() and session.read_paragraphs:
+                session.last_explained_index = max(0, len(session.read_paragraphs) - 1)
+            else:
+                session.last_explained_index = previous_index_before_explain
+            return StoryExplainResponse(
+                session_id=session.session_id,
+                explanation_language=session.explanation_language,
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+                newly_processed_text="",
+                recovered_from_error=True,
+                warning="Could not analyze the new passage just now; kept your previous story map.",
+            )
+        graph = self.apply_patch(session, patch)
+        return StoryExplainResponse(
+            session_id=session.session_id,
+            explanation_language=session.explanation_language,
+            story_graph=graph,
+            locked_name_overrides=session.display_overrides(),
+            keyterms=session.get_keyterms(),
+            newly_processed_text=newly_processed,
+            recovered_from_error=False,
+            warning=None,
+        )
+
+    async def who_is(
+        self,
+        session_id: str,
+        llm_json_fn: LlmJsonCallable[LlmWhoIsResult],
+        *,
+        character_ref: str,
+        utterance: str | None = None,
+    ) -> StoryWhoIsResponse:
+        """Explain one character strictly from text read aloud so far."""
+        session = self.get_session(session_id)
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[session.explanation_language]
+        matched = session.resolve_character(character_ref)
+
+        read_so_far = "\n\n".join(session.read_paragraphs).strip()
+        if not read_so_far and not session.all_characters:
+            return StoryWhoIsResponse(
+                session_id=session.session_id,
+                character_id=None,
+                canonical_name=None,
+                found=False,
+                uncertain=False,
+                explanation=(
+                    "No story lines have been read yet."
+                    if session.explanation_language == "en-IN"
+                    else f"({lang_native}) अभी तक कोई कहानी नहीं पढ़ी गई है।"
+                ),
+                explanation_language=session.explanation_language,
+            )
+
+        system_prompt = (
+            f"You are Panna's character guide. {NO_SPOILER_RULES}\n"
+            f"Answer in everyday spoken {lang_en} ({lang_native}, {session.explanation_language}) "
+            "using its native script in 1 to 2 short sentences. "
+            "If the character has NOT appeared in read_text, set found=false and say so plainly. "
+            "Return ONLY valid JSON matching the schema."
+        )
+        user_payload = {
+            "explanation_language": session.explanation_language,
+            "requested_character": character_ref,
+            "reader_utterance": utterance or "",
+            "matched_character": matched.model_dump() if matched else None,
+            "story_graph": session.story_graph.model_dump(by_alias=True),
+            "locked_name_overrides": session.display_overrides(),
+            "read_text_so_far": read_so_far,
+        }
+        result = await llm_json_fn(
+            system_prompt,
+            json.dumps(user_payload, ensure_ascii=False),
+            "panna_who_is",
+            WHO_IS_JSON_SCHEMA,
+            LlmWhoIsResult,
+        )
+        char_id = matched.id if matched is not None else result.character_id
+        canonical = matched.canonical_name if matched is not None else result.canonical_name
+        if canonical:
+            canonical = _resolve_override(canonical, session.locked_name_overrides)
+        return StoryWhoIsResponse(
+            session_id=session.session_id,
+            character_id=char_id,
+            canonical_name=canonical,
+            found=result.found or matched is not None,
+            uncertain=matched.uncertain if matched is not None else result.uncertain,
+            explanation=_apply_text_overrides(result.explanation.strip(), session.locked_name_overrides),
+            explanation_language=session.explanation_language,
+        )
+
+    async def fix_name(
+        self,
+        session_id: str,
+        llm_json_fn: LlmJsonCallable[LlmFixNameResult],
+        *,
+        utterance: str,
+    ) -> StoryFixNameResponse:
+        """Extract {old_name, corrected_name}, apply immediately, and lock permanently."""
+        session = self.get_session(session_id)
+        system_prompt = (
+            "Extract the reader's character-name correction from the utterance. "
+            "The reader may speak in English, Hindi, Marathi, Hinglish, or another Indian language. "
+            "Identify old_name (the wrong spelling currently in the story) and corrected_name "
+            "(the spelling the reader wants). Prefer matching known_characters for old_name when applicable. "
+            "Return ONLY valid JSON matching the schema."
+        )
+        user_payload = {
+            "utterance": utterance,
+            "known_characters": [
+                {"id": char.id, "canonical_name": char.canonical_name, "aliases": char.aliases}
+                for char in session.all_characters.values()
+            ],
+            "locked_name_overrides": session.display_overrides(),
+        }
+        result = await llm_json_fn(
+            system_prompt,
+            json.dumps(user_payload, ensure_ascii=False),
+            "panna_fix_name",
+            FIX_NAME_JSON_SCHEMA,
+            LlmFixNameResult,
+        )
+        graph = self.apply_name_override(session, result.old_name, result.corrected_name)
+        return StoryFixNameResponse(
+            session_id=session.session_id,
+            old_name=result.old_name.strip(),
+            corrected_name=result.corrected_name.strip(),
+            story_graph=graph,
+            locked_name_overrides=session.display_overrides(),
+            keyterms=session.get_keyterms(),
+            pushed_to_stt=False,
+        )
+
+    def apply_translation_patch(
+        self,
+        session: StorySession,
+        translated: LlmTranslatedGraph,
+    ) -> StoryGraph:
+        """Apply translated labels/bios/events/summary preserving exact IDs and edges."""
+        bio_by_id = {
+            item.id: item.short_bio.strip()
+            for item in translated.characters
+            if item.id in session.all_characters and item.short_bio.strip()
+        }
+        for char_id, new_bio in bio_by_id.items():
+            session.all_characters[char_id].short_bio = _apply_text_overrides(
+                new_bio,
+                session.locked_name_overrides,
+            )[:280]
+
+        label_by_edge: dict[tuple[str, str], str] = {}
+        for rel in translated.relationships:
+            edge_key = (rel.source, rel.target)
+            if edge_key in session.all_relationships:
+                trimmed = _trim_relationship_label(
+                    _apply_text_overrides(rel.label, session.locked_name_overrides)
+                )
+                if trimmed:
+                    label_by_edge[edge_key] = trimmed
+        for edge_key, new_label in label_by_edge.items():
+            existing_rel = session.all_relationships[edge_key]
+            session.all_relationships[edge_key] = StoryRelationship(
+                source=existing_rel.source,
+                target=existing_rel.target,
+                label=new_label,
+            )
+
+        if translated.events and len(translated.events) == len(session.all_events):
+            session.all_events = [
+                _apply_text_overrides(ev.strip(), session.locked_name_overrides) or orig
+                for ev, orig in zip(translated.events, session.all_events)
+            ]
+        elif translated.events:
+            # Keep original count bounded cleanly if LLM dropped/added items.
+            target_len = len(session.all_events)
+            merged_events: list[str] = []
+            for idx in range(target_len):
+                candidate = (
+                    translated.events[idx].strip() if idx < len(translated.events) else ""
+                )
+                merged_events.append(
+                    _apply_text_overrides(candidate, session.locked_name_overrides)
+                    if candidate
+                    else session.all_events[idx]
+                )
+            session.all_events = merged_events
+
+        summary = [
+            _apply_text_overrides(line.strip(), session.locked_name_overrides)
+            for line in translated.summary_lines
+            if isinstance(line, str) and line.strip()
+        ][:MAX_SUMMARY_LINES]
+
+        return session.rebuild_active_graph(
+            summary_lines=summary if summary else session.story_graph.summary_lines
+        )
+
+    async def change_language(
+        self,
+        session_id: str,
+        requested_language: str,
+        llm_json_fn: LlmJsonCallable[LlmTranslatedGraph] | None = None,
+    ) -> StoryLanguageResponse:
+        """Switch explanation language persistently and redraw existing map labels/summary.
+
+        If requested_language is unsupported, keeps the current language unchanged and
+        returns a polite message in the active explanation language.
+        """
+        session = self.get_session(session_id)
+        requested = requested_language.strip()
+
+        if requested not in SUPPORTED_LANGUAGE_LABELS:
+            current_lang = session.explanation_language
+            polite = POLITE_UNSUPPORTED_MESSAGES[current_lang]
+            return StoryLanguageResponse(
+                session_id=session.session_id,
+                supported=False,
+                changed=False,
+                translated=False,
+                explanation_language=current_lang,
+                requested_language=requested,
+                polite_message=polite,
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+            )
+
+        target_lang: ExplanationLanguage = requested  # type: ignore[assignment]
+        previous_lang = session.explanation_language
+        has_graph_content = bool(
+            session.all_characters
+            or session.all_events
+            or session.story_graph.summary_lines
+        )
+
+        if not has_graph_content:
+            session.explanation_language = target_lang
+            return StoryLanguageResponse(
+                session_id=session.session_id,
+                supported=True,
+                changed=(target_lang != previous_lang),
+                translated=False,
+                explanation_language=target_lang,
+                requested_language=requested,
+                polite_message=None,
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+            )
+
+        if target_lang == previous_lang:
+            return StoryLanguageResponse(
+                session_id=session.session_id,
+                supported=True,
+                changed=False,
+                translated=False,
+                explanation_language=target_lang,
+                requested_language=requested,
+                polite_message=None,
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+            )
+
+        if llm_json_fn is None:
+            raise ValueError("LLM translator is required when redrawing an existing story map.")
+
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[target_lang]
+        system_prompt = (
+            f"You are Panna's multilingual story-map translator. {NO_SPOILER_RULES}\n"
+            f"Translate short_bio, relationship labels (1-3 words), events (same order and count), "
+            f"and summary_lines (max 3 lines) into everyday spoken {lang_en} ({lang_native}, {target_lang}) "
+            "using that language's native script.\n"
+            "CRITICAL: Keep EVERY character `id` and EVERY relationship `(from, to)` pair EXACTLY identical. "
+            "Do NOT add, remove, or invent characters, relationships, events, or facts. "
+            "Return ONLY valid JSON matching the schema."
+        )
+        user_payload = {
+            "target_language": target_lang,
+            "target_language_name": lang_en,
+            "locked_name_overrides": session.display_overrides(),
+            "characters": [
+                {"id": char.id, "canonical_name": char.canonical_name, "short_bio": char.short_bio}
+                for char in session.story_graph.characters
+            ],
+            "relationships": [
+                rel.model_dump(by_alias=True) for rel in session.story_graph.relationships
+            ],
+            "events": list(session.all_events),
+            "summary_lines": list(session.story_graph.summary_lines),
+        }
+        try:
+            translated = await llm_json_fn(
+                system_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+                "panna_translate_story_graph",
+                TRANSLATE_GRAPH_JSON_SCHEMA,
+                LlmTranslatedGraph,
+            )
+        except Exception as exc:
+            if getattr(exc, "code", None) == "invalid_api_key":
+                raise
+            return StoryLanguageResponse(
+                session_id=session.session_id,
+                supported=True,
+                changed=False,
+                translated=False,
+                explanation_language=previous_lang,
+                requested_language=requested,
+                polite_message=None,
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+                recovered_from_error=True,
+                warning="Could not redraw the story map in the new language just now; kept the previous map.",
+            )
+        # Persist the new language only after translation succeeds so failures keep old state intact.
+        session.explanation_language = target_lang
+        updated_graph = self.apply_translation_patch(session, translated)
+        return StoryLanguageResponse(
+            session_id=session.session_id,
+            supported=True,
+            changed=True,
+            translated=True,
+            explanation_language=target_lang,
+            requested_language=requested,
+            polite_message=None,
+            story_graph=updated_graph,
+            locked_name_overrides=session.display_overrides(),
+            keyterms=session.get_keyterms(),
+            recovered_from_error=False,
+            warning=None,
+        )
+
+    def reset_session_preserve_language(self, session_id: str, *, keep_language: bool = True) -> None:
+        key = session_id.strip() or "default"
+        existing = self._sessions.get(key)
+        saved_lang: ExplanationLanguage = (
+            existing.explanation_language if existing and keep_language else "hi-IN"
+        )
+        self._sessions[key] = StorySession(session_id=key, explanation_language=saved_lang)
+
+    async def generate_recall_questions(
+        self,
+        session_id: str,
+        llm_json_fn: LlmJsonCallable[LlmRecallQuestions],
+    ) -> RecallStartResponse:
+        """Generate 3 short spoiler-free recall questions strictly from read_paragraphs."""
+        session = self.get_session(session_id)
+        lang = session.explanation_language
+        read_so_far = "\n\n".join(session.read_paragraphs).strip()
+        if not read_so_far:
+            return RecallStartResponse(
+                session_id=session.session_id,
+                explanation_language=lang,
+                has_story=False,
+                questions=[],
+                closing_message=RECALL_NO_STORY_MESSAGES[lang],
+                recovered_from_error=False,
+            )
+
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
+        system_prompt = (
+            f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
+            f"Create EXACTLY 3 short, warm recall/comprehension questions based strictly on read_paragraphs, "
+            f"written in everyday spoken {lang_en} ({lang_native}, {lang}) using its native script. "
+            "Each question must be 1 short sentence suitable to read aloud. "
+            "Return ONLY valid JSON matching the schema."
+        )
+        user_payload = {
+            "explanation_language": lang,
+            "locked_name_overrides": session.display_overrides(),
+            "read_paragraphs": session.read_paragraphs,
+        }
+        try:
+            result = await llm_json_fn(
+                system_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+                "panna_recall_questions",
+                RECALL_QUESTIONS_JSON_SCHEMA,
+                LlmRecallQuestions,
+            )
+            cleaned = [
+                _apply_text_overrides(q.strip(), session.locked_name_overrides)
+                for q in result.questions
+                if isinstance(q, str) and q.strip()
+            ][:3]
+            if not cleaned:
+                raise ValueError("LLM returned zero recall questions")
+            return RecallStartResponse(
+                session_id=session.session_id,
+                explanation_language=lang,
+                has_story=True,
+                questions=cleaned,
+                closing_message=RECALL_COMPLETE_MESSAGES[lang],
+                recovered_from_error=False,
+            )
+        except Exception as exc:
+            if getattr(exc, "code", None) == "invalid_api_key":
+                raise
+            return RecallStartResponse(
+                session_id=session.session_id,
+                explanation_language=lang,
+                has_story=True,
+                questions=[],
+                closing_message=RECALL_COMPLETE_MESSAGES[lang],
+                recovered_from_error=True,
+            )
+
+    async def evaluate_recall_answer(
+        self,
+        session_id: str,
+        llm_json_fn: LlmJsonCallable[LlmRecallFeedback],
+        *,
+        question: str,
+        answer: str,
+        question_index: int,
+    ) -> RecallFeedbackResponse:
+        """Give a concise, warm 1-sentence spoken response strictly grounded in read_paragraphs."""
+        session = self.get_session(session_id)
+        lang = session.explanation_language
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
+        system_prompt = (
+            f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
+            f"Respond to the reader's spoken recall answer in EXACTLY 1 concise, warm spoken sentence "
+            f"in everyday {lang_en} ({lang_native}, {lang}) using its native script. "
+            "If they missed a detail, gently share what the read text actually said. "
+            "Return ONLY valid JSON matching the schema."
+        )
+        user_payload = {
+            "explanation_language": lang,
+            "locked_name_overrides": session.display_overrides(),
+            "read_paragraphs": session.read_paragraphs,
+            "question": question,
+            "reader_answer": answer,
+        }
+        try:
+            result = await llm_json_fn(
+                system_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+                "panna_recall_feedback",
+                RECALL_FEEDBACK_JSON_SCHEMA,
+                LlmRecallFeedback,
+            )
+            feedback = _apply_text_overrides(result.feedback.strip(), session.locked_name_overrides)
+            return RecallFeedbackResponse(
+                session_id=session.session_id,
+                explanation_language=lang,
+                question_index=question_index,
+                feedback=feedback,
+                is_last=(question_index >= 2),
+                recovered_from_error=False,
+            )
+        except Exception as exc:
+            if getattr(exc, "code", None) == "invalid_api_key":
+                raise
+            return RecallFeedbackResponse(
+                session_id=session.session_id,
+                explanation_language=lang,
+                question_index=question_index,
+                feedback=RECALL_FALLBACK_FEEDBACK[lang],
+                is_last=(question_index >= 2),
+                recovered_from_error=True,
+            )

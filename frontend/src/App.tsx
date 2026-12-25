@@ -1,0 +1,54 @@
+import { BookCover } from './components/BookCover';
+import { InkDot } from './components/InkDot';
+import { PrintedPage } from './components/PrintedPage';
+import { StoryMap } from './components/StoryMap';
+import { usePannaMachine } from './hooks/usePannaMachine';
+
+export function App() {
+  const {
+    view,
+    dotState,
+    explanationLanguage,
+    finalLines,
+    partialText,
+    storyGraph,
+    focusedCharacterId,
+    focusedExplanation,
+    connectionNotice,
+    openCover,
+    handlePageTap,
+  } = usePannaMachine();
+
+  return (
+    <div className="panna-shell">
+      {view === 'cover' ? (
+        <BookCover onOpen={openCover} />
+      ) : (
+        <>
+          <InkDot state={dotState} />
+          {view === 'map' ? (
+            <StoryMap
+              key="story-map"
+              storyGraph={storyGraph}
+              explanationLanguage={explanationLanguage}
+              focusedCharacterId={focusedCharacterId}
+              focusedExplanation={focusedExplanation}
+              dotState={dotState}
+              connectionNotice={connectionNotice}
+              onWake={handlePageTap}
+            />
+          ) : (
+            <PrintedPage
+              key="printed-page"
+              finalLines={finalLines}
+              partialText={partialText}
+              dotState={dotState}
+              connectionNotice={connectionNotice}
+              onWake={handlePageTap}
+            />
+          )}
+        </>
+      )}
+    </div>
+  );
+}
