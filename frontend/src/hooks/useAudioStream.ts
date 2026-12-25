@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientControlMessage, ServerEvent } from '../types/panna';
+import { SpeechGate } from '../lib/speechGate';
 
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_SAMPLE_COUNT = 1024;
@@ -49,6 +50,29 @@ export interface UseAudioStreamResult {
   stopPlayback: () => void;
   updateKeyterms: (terms: string[]) => void;
   syncLocalKeyterms: (terms: string[]) => void;
+}
+
+/**
+ * Immediately silence a streaming <audio> element so barge-in never leaks echo.
+ * Detaches handlers, pauses, resets src, and reloads to release buffered audio.
+ */
+export function silenceAudioElement(audioEl: HTMLAudioElement | null): void {
+  if (!audioEl) {
+    return;
+  }
+  audioEl.onended = null;
+  audioEl.onerror = null;
+  try {
+    audioEl.pause();
+  } catch {
+    // Ignore pause errors.
+  }
+  try {
+    audioEl.removeAttribute('src');
+    audioEl.load();
+  } catch {
+    // Ignore reset errors.
+  }
 }
 
 export function sanitizeKeyterms(rawTerms: string[]): string[] {
@@ -242,10 +266,13 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   const playbackTokenRef = useRef(0);
   const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const playbackResolveRef = useRef<((completed: boolean) => void) | null>(null);
+  const activeAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const activeObjectUrlRef = useRef<string | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const scriptNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const speechGateRef = useRef<SpeechGate>(new SpeechGate());
   const muteGainRef = useRef<GainNode | null>(null);
 
   const reconnectTimerRef = useRef<number | null>(null);
@@ -348,6 +375,19 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
       }
       // Drop reference immediately so decoded audio buffer is garbage-collected.
       source.buffer = null;
+    }
+    // Immediately silence any streaming <audio> element (barge-in must not leak echo).
+    const audioEl = activeAudioElRef.current;
+    activeAudioElRef.current = null;
+    silenceAudioElement(audioEl);
+    const objectUrl = activeObjectUrlRef.current;
+    activeObjectUrlRef.current = null;
+    if (objectUrl) {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // Ignore revoke errors.
+      }
     }
     const resolver = playbackResolveRef.current;
     playbackResolveRef.current = null;
@@ -458,6 +498,8 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
         const audioEl = new window.Audio();
         audioEl.src = objectUrl;
         audioEl.preload = 'auto';
+        activeAudioElRef.current = audioEl;
+        activeObjectUrlRef.current = objectUrl;
 
         return new Promise<boolean>((resolve) => {
           let settled = false;
@@ -466,12 +508,14 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
               return;
             }
             settled = true;
-            audioEl.onended = null;
-            audioEl.onerror = null;
-            URL.revokeObjectURL(objectUrl);
-            if (playbackSourceRef.current === null) {
-              // nothing else to clean
+            silenceAudioElement(audioEl);
+            if (activeAudioElRef.current === audioEl) {
+              activeAudioElRef.current = null;
             }
+            if (activeObjectUrlRef.current === objectUrl) {
+              activeObjectUrlRef.current = null;
+            }
+            URL.revokeObjectURL(objectUrl);
             const resolver = playbackResolveRef.current;
             playbackResolveRef.current = null;
             if (resolver) {
@@ -582,17 +626,26 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     (buffer: ArrayBuffer, rms: number) => {
       // Half-duplex gate: strictly drop outgoing mic PCM while Panna is speaking or before init.
       if (!activeRef.current || sleepingRef.current || mutedRef.current || !wsInitSentRef.current) {
+        speechGateRef.current.reset();
         return;
       }
       if (rms >= LOCAL_SPEECH_RMS_THRESHOLD) {
         recordSpeechActivity();
+      }
+      // Client-side RMS speech gate: only send during speech + 1.8s hangover, flushing
+      // the pre-roll buffer on speech onset so the first syllable is never clipped.
+      const chunksToSend = speechGateRef.current.push(buffer, rms);
+      if (chunksToSend.length === 0) {
+        return;
       }
       const socket = wsRef.current;
       if (socket && socket.readyState === WebSocket.OPEN) {
         if (socket.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
           return;
         }
-        socket.send(buffer);
+        for (const chunk of chunksToSend) {
+          socket.send(chunk);
+        }
       }
     },
     [recordSpeechActivity]

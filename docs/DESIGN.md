@@ -12,7 +12,7 @@ Panna is a zero-button, voice-first web reading companion shaped like a single p
 
 ## 3. Core Experience Flow
 1. **Closed Book Cover**: Warm cloth/paper book cover with title *पन्ना / Panna* and one quiet subtitle. A single tap opens the book and turns on the microphone and audio. (Mic stays off until tapped.)
-2. **Ephemeral Session (No Book Index)**: Sessions are ephemeral and live in backend memory keyed by a per-tab `session_id`; there is **no** browser `localStorage`/`sessionStorage`/`IndexedDB` persistence and no chapter index. Refreshing starts a fresh session.
+2. **Text-Only Chapter Persistence (No Book Index)**: Sessions live in backend memory keyed by a per-tab `session_id`, and **text-only** chapter state (`finalLines` with `status === 'story'`, `storyGraph`, `lockedNameOverrides`, `explanationLanguage`) is saved in `localStorage` under `panna_chapter_v1`. On reopen, `POST /api/story/restore` rehydrates the session and Panna speaks a brief "Previously…" recap. **Never** store audio buffers, PCM frames, or blobs in `localStorage` or on disk; no `sessionStorage`/`IndexedDB`; no chapter index. Closing the book clears the saved state.
    - First visit: Shows a short printed preface with example spoken phrases and invites you to start reading.
 3. **Printed Reading Page**: Spoken sentences appear live like ink on cotton paper, with automatic language detection. Nothing else is on screen except one small vermilion ink dot showing state.
 4. **Voice Intent Understanding**: After each finished sentence, Sarvam Prism classifies it with no fixed command words needed ("Panna" is optional). Sentences appear as spoken; if Prism classifies one as a request, it softly fades off the page.
@@ -32,7 +32,7 @@ Panna is a zero-button, voice-first web reading companion shaped like a single p
 ## 4. Features
 ### In Scope (v1)
 - Closed cover + tap-to-enable audio/mic.
-- Ephemeral in-memory sessions (zero browser storage; per-tab `session_id`).
+- Text-only `localStorage` chapter persistence (`panna_chapter_v1`) + `/api/story/restore` rehydration with a spoken "Previously…" recap (zero audio storage; per-tab `session_id`).
 - Live transcription with automatic language detection (`language_code=auto`, `mode=codemix`, dynamic `keyterms`).
 - Zero-button voice intent routing across English, 10 Indian languages, and Hinglish.
 - Incremental custom SVG story map (max 8 active characters; aliases merged; `?` for uncertain; 1–3 word labels; margin events; max 3 summary lines).

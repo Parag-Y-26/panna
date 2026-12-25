@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import re
 import time
@@ -41,6 +42,8 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
+logger = logging.getLogger("panna.sarvam")
+
 BACKEND_DIR = Path(__file__).resolve().parent
 ENV_FILE = BACKEND_DIR / ".env"
 
@@ -51,8 +54,11 @@ SARVAM_PRISM_URL = "https://api.sarvam.ai/v2/systemone"
 SARVAM_PRISM_MODEL = "sarvam-prism"
 SARVAM_CHAT_URL = "https://api.sarvam.ai/v2/chat/completions"
 SARVAM_LLM_MODEL = "sarvam-105b"
+# Latency-sensitive low-output JSON routes use the faster conversational model by default.
+SARVAM_FAST_CHAT_MODEL = "sarvam-105b-conversations"
 SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
 SARVAM_TRANSLATE_URL = "https://api.sarvam.ai/translate"
+SARVAM_TEXT_LID_URL = "https://api.sarvam.ai/text-lid"
 SARVAM_TRANSLATE_MODEL = "mayura:v1"
 SARVAM_TTS_STREAM_URL = "https://api.sarvam.ai/text-to-speech/stream"
 SARVAM_TTS_MODEL = "bulbul:v4-flash"
@@ -134,72 +140,92 @@ ALLOWED_INTENTS: tuple[IntentName, ...] = (
 )
 
 SUPPORTED_LANGUAGE_CRITERIA: dict[TargetLanguage, str] = {
-    "hi-IN": "Reader explicitly asks to explain in Hindi (हिन्दी / Hindi mein).",
-    "bn-IN": "Reader explicitly asks to explain in Bengali / Bangla (বাংলা).",
-    "gu-IN": "Reader explicitly asks to explain in Gujarati (ગુજરાતી).",
-    "kn-IN": "Reader explicitly asks to explain in Kannada (ಕನ್ನಡ).",
-    "ml-IN": "Reader explicitly asks to explain in Malayalam (മലയാളം).",
-    "mr-IN": "Reader explicitly asks to explain in Marathi (मराठी).",
-    "od-IN": "Reader explicitly asks to explain in Odia / Oriya (ଓଡ଼ିଆ).",
-    "pa-IN": "Reader explicitly asks to explain in Punjabi (ਪੰਜਾਬੀ).",
-    "ta-IN": "Reader explicitly asks to explain in Tamil (தமிழ்).",
-    "te-IN": "Reader explicitly asks to explain in Telugu (తెలుగు).",
-    "en-IN": "Reader explicitly asks to explain in English.",
+    "hi-IN": "Reader asks to explain in Hindi (हिन्दी).",
+    "bn-IN": "Reader asks to explain in Bengali/Bangla (বাংলা).",
+    "gu-IN": "Reader asks to explain in Gujarati (ગુજરાતી).",
+    "kn-IN": "Reader asks to explain in Kannada (ಕನ್ನಡ).",
+    "ml-IN": "Reader asks to explain in Malayalam (മലയാളം).",
+    "mr-IN": "Reader asks to explain in Marathi (मराठी).",
+    "od-IN": "Reader asks to explain in Odia/Oriya (ଓଡ଼ିଆ).",
+    "pa-IN": "Reader asks to explain in Punjabi (ਪੰਜਾਬੀ).",
+    "ta-IN": "Reader asks to explain in Tamil (தமிழ்).",
+    "te-IN": "Reader asks to explain in Telugu (తెలుగు).",
+    "en-IN": "Reader asks to explain in English.",
     "unsupported": (
-        "Reader explicitly asks for a language NOT in the 11 supported languages "
-        "(e.g. French, Spanish, German, Japanese), or no specific supported language is named."
+        "Reader asks for a language outside the 11 supported (e.g. French, Spanish, German, Japanese), "
+        "or names no supported language."
     ),
 }
 
 INTENT_CRITERIA: dict[IntentName, str] = {
     "story": (
-        "Default option. Book prose, narration, or QUOTED CHARACTER DIALOGUE read aloud from the story — "
-        "EVEN when a character says commands like 'Explain yourself!', 'Explain in English,' she whispered, "
-        "'Wait a minute, who is this?', 'Stop!', 'Ruko', or 'Bas aaj ke liye itna,' kaha dadaji ne. "
-        "Any quoted speech, dialogue tag (said, asked, whispered, kaha, mhanala, म्हणाली), or unsure input belongs here."
+        "Default. Book prose, narration, or QUOTED CHARACTER DIALOGUE read aloud — EVEN when a character says "
+        "commands like 'Explain yourself!', 'Explain in English,' she whispered, 'Stop!', 'Ruko', or "
+        "'Bas aaj ke liye itna,' kaha dadaji ne. Any quoted speech, dialogue tag (said, asked, whispered, kaha, "
+        "mhanala, म्हणाली), or unsure input belongs here."
     ),
     "explain": (
-        "The READER themselves (not a character in the book) asks what just happened, asks for a summary, "
-        "recap, or explanation of the scene in English, Hindi, Marathi, Hinglish, or another Indian language "
+        "The READER (not a character) asks what just happened, for a summary, recap, or explanation "
         "(e.g. 'Wait, what just happened?', 'Kya hua abhi?', 'Samaaj nahi aaya', 'Ek baar samjhao', 'काय झालं?')."
     ),
     "change_language": (
-        "The READER themselves explicitly asks to switch the explanation language "
+        "The READER explicitly asks to switch explanation language "
         "(e.g. 'Tamil mein batao', 'Explain in Marathi', 'Switch to Bengali', 'French mein samjhao'). "
-        "NEVER select this for dialogue inside quotation marks or characters talking about languages."
+        "NEVER for dialogue inside quotation marks or characters talking about languages."
     ),
     "who_is": (
-        "The READER themselves asks who a specific character is "
+        "The READER asks who a specific character is "
         "(e.g. 'Yeh Ravi kaun hai?', 'Who is Meera?', 'Ha Mahesh kon ahe?', 'हा कोण आहे?'). "
-        "NEVER select this for a character inside the story asking who someone is."
+        "NEVER for a character inside the story asking who someone is."
     ),
     "fix_name": (
-        "The READER themselves corrects a misspelled or misheard character name "
+        "The READER corrects a misspelled or misheard character name "
         "(e.g. 'It is Raavi, not Ravi', 'Ravi nahi Raavi hai', 'Tyacha naav Suresh ahe, Ramesh nahi'). "
-        "NEVER select this for dialogue where a character lies about or states their own name."
+        "NEVER for dialogue where a character states or lies about their own name."
     ),
     "define_word": (
-        "The READER themselves asks what a word or phrase means "
+        "The READER asks what a word or phrase means "
         "(e.g. 'What does lantern mean?', 'Lantern ka matlab kya hai?', 'What is the meaning of dhundh?', "
-        "'Ya shabdacha arth kay?'). NEVER select this for dialogue inside quotation marks."
+        "'Ya shabdacha arth kay?'). NEVER for dialogue inside quotation marks."
     ),
     "pause": (
-        "The READER themselves asks to pause reading/listening briefly "
+        "The READER asks to pause reading/listening briefly "
         "(e.g. 'Ek minute', 'Hold on, pause', 'Thamba ek minute', 'Pause reading'). "
-        "NEVER select this for character dialogue like 'Stop!' or 'Ruko!'."
+        "NEVER for character dialogue like 'Stop!' or 'Ruko!'."
     ),
     "resume": (
-        "The READER themselves asks to continue or resume reading after a pause or interruption "
+        "The READER asks to continue or resume reading after a pause "
         "(e.g. 'Chalo, aage padhte hain', 'Let's continue reading', 'Chala pudhe vachuya'). "
-        "Especially relevant when app_state is PAUSED."
+        "Especially when app_state is PAUSED."
     ),
     "close": (
-        "The READER themselves clearly asks to stop/close the book session for today "
+        "The READER clearly asks to stop/close the book for today "
         "(e.g. 'Bas, aaj ke liye itna', 'Close the book', 'Aaj itkacha bas', 'Done reading for today'). "
-        "In CONFIRM_CLOSE state, a clear confirmation like 'yes, close it' also maps here. "
-        "NEVER select this for dialogue tags or characters ending a conversation inside the story."
+        "In CONFIRM_CLOSE, a clear confirmation like 'yes, close it' maps here. "
+        "NEVER for dialogue tags or characters ending a conversation inside the story."
     ),
 }
+
+
+def companion_hint_pattern(companion_name: str) -> re.Pattern[str]:
+    """Match the companion's wake-word (custom name or default 'Panna'/'पन्ना')."""
+    names = {"panna", "पन्ना"}
+    cleaned = (companion_name or "").strip()
+    if cleaned:
+        names.add(cleaned.casefold())
+    escaped = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return re.compile(rf"(?<!\w)({escaped})(?!\w)", re.IGNORECASE)
+
+
+def build_intent_criteria(companion_name: str = "Panna") -> dict[IntentName, str]:
+    """Return INTENT_CRITERIA with the companion's custom name substituted for 'Panna'."""
+    name = (companion_name or "Panna").strip() or "Panna"
+    if name.casefold() == "panna":
+        return dict(INTENT_CRITERIA)
+    return {
+        intent: text.replace("Panna", name)
+        for intent, text in INTENT_CRITERIA.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -215,6 +241,7 @@ class BackendSettings:
     sleep_timeout_seconds: int
     env_file_exists: bool
     env: str = "development"
+    sarvam_fast_chat_model: str = "sarvam-105b-conversations"
     rate_limit_llm_per_ip: int = DEFAULT_RATE_LIMIT_LLM_PER_IP
     rate_limit_llm_global: int = DEFAULT_RATE_LIMIT_LLM_GLOBAL
     rate_limit_tts_per_ip: int = DEFAULT_RATE_LIMIT_TTS_PER_IP
@@ -283,6 +310,10 @@ def load_settings() -> BackendSettings:
     stt_model = configured_model or SARVAM_STT_MODEL
     prism_model = os.getenv("SARVAM_PRISM_MODEL", SARVAM_PRISM_MODEL).strip() or SARVAM_PRISM_MODEL
     llm_model = os.getenv("SARVAM_LLM_MODEL", SARVAM_LLM_MODEL).strip() or SARVAM_LLM_MODEL
+    fast_chat_model = (
+        os.getenv("SARVAM_FAST_CHAT_MODEL", SARVAM_FAST_CHAT_MODEL).strip()
+        or SARVAM_FAST_CHAT_MODEL
+    )
     env_name = os.getenv("ENV", "").strip().lower() or "development"
 
     return BackendSettings(
@@ -290,6 +321,7 @@ def load_settings() -> BackendSettings:
         sarvam_stt_model=stt_model,
         sarvam_prism_model=prism_model,
         sarvam_llm_model=llm_model,
+        sarvam_fast_chat_model=fast_chat_model,
         intent_confidence_threshold=_parse_probability(
             os.getenv("INTENT_CONFIDENCE_THRESHOLD"),
             DEFAULT_INTENT_CONFIDENCE_THRESHOLD,
@@ -439,6 +471,14 @@ def parse_upstream_event(
         return None, last_final_monotonic
 
     event_name = payload.get("event")
+    if event_name == "session.end":
+        # Audit real billed STT seconds (saaras:v4 bills per minute of audio).
+        duration = payload.get("audio_duration_s")
+        if duration is None:
+            duration = payload.get("duration_s")
+        logger.info("saaras session.end audio_duration_s=%s", duration)
+        return None, last_final_monotonic
+
     if event_name == "session.begin":
         return (
             StatusEvent(
@@ -894,9 +934,11 @@ def build_prism_intent_payload(
     app_state: AppStateName,
     character_options: list[tuple[str, str]] | None = None,
     model: str = SARVAM_PRISM_MODEL,
+    companion_name: str = "Panna",
 ) -> dict[str, Any]:
     """Build a strict POST /v2/systemone payload with zero forbidden/unknown keys."""
-    panna_mentioned = bool(PANNA_HINT_PATTERN.search(current_sentence))
+    companion = (companion_name or "Panna").strip() or "Panna"
+    panna_mentioned = bool(companion_hint_pattern(companion).search(current_sentence))
     known_names = [label for _, label in (character_options or [])]
 
     state: dict[str, Any] = {
@@ -913,13 +955,13 @@ def build_prism_intent_payload(
             "type": "choice",
             "instructions": (
                 "Decide what the reader just said during a live read-aloud book session. "
-                "Saying 'Panna' is an optional contextual hint that the reader is addressing the app, "
+                f"Saying '{companion}' is an optional contextual hint that the reader is addressing the app, "
                 "never required. Understand natural phrasing in English, all 10 Indian languages "
                 "(Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu), "
                 "and Hinglish. Treat quotation marks, narrative prose, or characters speaking commands "
                 "inside the story strictly as 'story'. When unsure, pick 'story'."
             ),
-            "criteria": dict(INTENT_CRITERIA),
+            "criteria": build_intent_criteria(companion),
         },
         "target_language": {
             "type": "choice",
@@ -962,6 +1004,7 @@ def parse_prism_intent_response(
     current_sentence: str,
     threshold: float = DEFAULT_INTENT_CONFIDENCE_THRESHOLD,
     character_options: list[tuple[str, str]] | None = None,
+    companion_name: str = "Panna",
 ) -> IntentResponse:
     """Validate Prism probabilities and apply the confidence fallback threshold."""
     answers = data.get("answers")
@@ -1020,7 +1063,7 @@ def parse_prism_intent_response(
         target_character=target_char_name,
         target_character_id=target_char_id,
         target_character_confidence=target_char_conf,
-        panna_mentioned=bool(PANNA_HINT_PATTERN.search(current_sentence)),
+        panna_mentioned=bool(companion_hint_pattern(companion_name).search(current_sentence)),
     )
 
 
@@ -1036,6 +1079,7 @@ async def classify_intent(
     model: str = SARVAM_PRISM_MODEL,
     timeout: float = 15.0,
     client: httpx.AsyncClient | None = None,
+    companion_name: str = "Panna",
 ) -> IntentResponse:
     """Classify one finalized utterance via sarvam-prism POST /v2/systemone."""
     payload = build_prism_intent_payload(
@@ -1045,6 +1089,7 @@ async def classify_intent(
         app_state=app_state,
         character_options=character_options,
         model=model,
+        companion_name=companion_name,
     )
     try:
         async with _http_client_scope(client, timeout) as (http_client, request_timeout):
@@ -1087,6 +1132,7 @@ async def classify_intent(
         current_sentence=current_sentence,
         threshold=threshold,
         character_options=character_options,
+        companion_name=companion_name,
     )
 
 
@@ -1101,6 +1147,9 @@ def _strip_json_fences(raw_text: str) -> str:
     return text.strip()
 
 
+DEFAULT_LLM_MAX_TOKENS = 900
+
+
 async def call_sarvam_105b_json(
     *,
     api_key: str,
@@ -1113,6 +1162,7 @@ async def call_sarvam_105b_json(
     temperature: float = 0.1,
     timeout: float = 45.0,
     client: httpx.AsyncClient | None = None,
+    max_tokens: int | None = None,
 ) -> TModel:
     """Call sarvam-105b with strict JSON schema output, retrying once on error or bad JSON."""
     messages: list[dict[str, str]] = [
@@ -1121,13 +1171,14 @@ async def call_sarvam_105b_json(
     ]
     last_error = "Unknown JSON validation error"
     last_code = "invalid_llm_json"
+    effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_LLM_MAX_TOKENS
 
     for attempt in range(2):
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": 1800,
+            "max_tokens": effective_max_tokens,
             # Disable thinking mode so reasoning tokens do not consume max_tokens and truncate JSON.
             "reasoning_effort": None,
             "response_format": {
@@ -1172,6 +1223,22 @@ async def call_sarvam_105b_json(
 
         try:
             body = response.json()
+            usage = body.get("usage")
+            if isinstance(usage, dict):
+                prompt_details = usage.get("prompt_tokens_details")
+                cached_tokens = usage.get("cached_tokens")
+                if cached_tokens is None and isinstance(prompt_details, dict):
+                    cached_tokens = prompt_details.get("cached_tokens")
+                logger.debug(
+                    "sarvam-105b usage schema=%s model=%s prompt_tokens=%s completion_tokens=%s "
+                    "reasoning_tokens=%s cached_tokens=%s",
+                    schema_name,
+                    model,
+                    usage.get("prompt_tokens"),
+                    usage.get("completion_tokens"),
+                    usage.get("reasoning_tokens"),
+                    cached_tokens,
+                )
             raw_content = body["choices"][0]["message"]["content"]
             if not isinstance(raw_content, str):
                 raise TypeError("Assistant content was not a string")
@@ -1321,6 +1388,36 @@ async def synthesize_speech(
     return _concat_wav_in_memory(wav_clips)
 
 
+# Bounded in-memory cache for fixed static system phrases only (never user story content).
+STATIC_TTS_CACHE_MAX_ENTRIES = 64
+_static_tts_cache: dict[tuple[str, str, str], bytes] = {}
+
+
+def _normalize_static_tts_text(text: str) -> str:
+    return " ".join(text.strip().split())
+
+
+def get_cached_static_tts(
+    text: str, language_code: str, speaker: str
+) -> bytes | None:
+    key = (language_code, speaker, _normalize_static_tts_text(text))
+    return _static_tts_cache.get(key)
+
+
+def put_cached_static_tts(
+    text: str, language_code: str, speaker: str, audio: bytes
+) -> None:
+    if len(_static_tts_cache) >= STATIC_TTS_CACHE_MAX_ENTRIES:
+        # Evict the oldest entry (dict preserves insertion order).
+        _static_tts_cache.pop(next(iter(_static_tts_cache)))
+    key = (language_code, speaker, _normalize_static_tts_text(text))
+    _static_tts_cache[key] = audio
+
+
+def clear_static_tts_cache() -> None:
+    _static_tts_cache.clear()
+
+
 def apply_pronunciation_hints(text: str, hints: dict[str, str] | None) -> str:
     """Replace corrected display names with native-script phonetic hints for accurate TTS."""
     if not hints:
@@ -1349,50 +1446,104 @@ async def synthesize_speech_stream(
     """Yield raw audio chunks from bulbul:v4-flash `POST /text-to-speech/stream`.
 
     Streams MP3 chunks as they are generated so playback starts on the first chunk.
-    Never writes audio to disk. Caller must consume the async iterator.
+    Long text is split into <=2,400-char chunks (well under the 3,500-char upstream
+    limit) and each chunk is streamed sequentially. Never writes audio to disk.
     """
     speaker = BULBUL_SPEAKERS_BY_LANGUAGE.get(language_code, SARVAM_TTS_DEFAULT_SPEAKER)
     spoken_text = apply_pronunciation_hints(text, pronunciation_hints)
-    payload = {
-        "text": spoken_text,
-        "language_code": language_code,
-        "model": SARVAM_TTS_MODEL,
-        "speaker": speaker,
-        "pace": pace,
-        "enable_preprocessing": True,
-        "output_audio_codec": "mp3",
-    }
+    chunks = _split_tts_chunks(spoken_text)
     async with _http_client_scope(client, timeout) as (http_client, request_timeout):
-        request_kwargs: dict[str, Any] = {
-            "headers": _auth_headers(api_key),
-            "json": payload,
-        }
-        if request_timeout is not None:
-            request_kwargs["timeout"] = request_timeout
-        try:
-            async with http_client.stream(
-                "POST", SARVAM_TTS_STREAM_URL, **request_kwargs
-            ) as response:
-                if response.status_code in (401, 403):
-                    raise SarvamApiError(
-                        "invalid_api_key",
-                        "Sarvam Bulbul rejected the API key.",
-                        status_code=401,
-                    )
-                if response.status_code >= 400:
-                    raise SarvamApiError(
-                        "tts_http_error",
-                        f"Sarvam Bulbul returned HTTP {response.status_code}.",
-                        status_code=502,
-                    )
-                async for chunk in response.aiter_bytes():
-                    if chunk:
-                        yield chunk
-        except httpx.HTTPError as exc:
-            raise SarvamApiError(
-                "tts_unreachable",
-                f"Failed to reach Sarvam Bulbul TTS ({type(exc).__name__}).",
-            ) from exc
+        for chunk_text in chunks:
+            payload = {
+                "text": chunk_text,
+                "language_code": language_code,
+                "model": SARVAM_TTS_MODEL,
+                "speaker": speaker,
+                "pace": pace,
+                "enable_preprocessing": True,
+                "output_audio_codec": "mp3",
+            }
+            request_kwargs: dict[str, Any] = {
+                "headers": _auth_headers(api_key),
+                "json": payload,
+            }
+            if request_timeout is not None:
+                request_kwargs["timeout"] = request_timeout
+            try:
+                async with http_client.stream(
+                    "POST", SARVAM_TTS_STREAM_URL, **request_kwargs
+                ) as response:
+                    if response.status_code in (401, 403):
+                        raise SarvamApiError(
+                            "invalid_api_key",
+                            "Sarvam Bulbul rejected the API key.",
+                            status_code=401,
+                        )
+                    if response.status_code >= 400:
+                        raise SarvamApiError(
+                            "tts_http_error",
+                            f"Sarvam Bulbul returned HTTP {response.status_code}.",
+                            status_code=502,
+                        )
+                    async for audio_chunk in response.aiter_bytes():
+                        if audio_chunk:
+                            yield audio_chunk
+            except httpx.HTTPError as exc:
+                raise SarvamApiError(
+                    "tts_unreachable",
+                    f"Failed to reach Sarvam Bulbul TTS ({type(exc).__name__}).",
+                ) from exc
+
+
+async def validate_sarvam_key(
+    api_key: str,
+    *,
+    timeout: float = 10.0,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Validate a Sarvam API key against the authenticated `POST /text-lid` endpoint.
+
+    Returns "ok" on 200. Raises SarvamApiError with code:
+      - "invalid_key" (status 401) on 401/403
+      - "insufficient_credits" (status 402) on 402
+      - "validation_unreachable" (status 502) on network/5xx/timeout
+    """
+    payload = {"input": "hi", "model": "mayura:v1"}
+    try:
+        async with _http_client_scope(client, timeout) as (http_client, request_timeout):
+            response = await _post_json(
+                http_client,
+                SARVAM_TEXT_LID_URL,
+                headers=_auth_headers(api_key),
+                payload=payload,
+                timeout=request_timeout,
+            )
+    except httpx.HTTPError as exc:
+        raise SarvamApiError(
+            "validation_unreachable",
+            "Could not reach Sarvam to verify the key — please try again in a moment.",
+            status_code=502,
+        ) from exc
+
+    if response.status_code in (401, 403):
+        raise SarvamApiError(
+            "invalid_key",
+            "That Sarvam key was not recognized — please check and try again.",
+            status_code=401,
+        )
+    if response.status_code == 402:
+        raise SarvamApiError(
+            "insufficient_credits",
+            "This Sarvam key has no credits remaining — top up on the Sarvam Dashboard.",
+            status_code=402,
+        )
+    if response.status_code >= 400:
+        raise SarvamApiError(
+            "validation_unreachable",
+            "Could not verify the key with Sarvam right now — please try again in a moment.",
+            status_code=502,
+        )
+    return "ok"
 
 
 async def translate_text(

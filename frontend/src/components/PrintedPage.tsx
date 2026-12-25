@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { DotState, ExplanationLanguage, StoryGraph, TranscriptLine } from '../types/panna';
 import { collectCanonicalNames, segmentLineByNames } from '../lib/nameUnderline';
+import { splitPartialText } from '../lib/partialText';
+import { ensurePretextFonts, layoutAroundObstacle } from '../lib/pretextLayout';
 
 const PREFACE_EXAMPLES_BY_LANGUAGE: Record<ExplanationLanguage, readonly string[]> = {
   'hi-IN': [
@@ -111,6 +113,8 @@ export function PrintedPage({
 }: PrintedPageProps) {
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const evidenceRef = useRef<HTMLSpanElement | null>(null);
+  const partialPrevRef = useRef<string>('');
+  const [liftedName, setLiftedName] = useState<string | null>(null);
   const prefaceExamples =
     PREFACE_EXAMPLES_BY_LANGUAGE[explanationLanguage] ?? PREFACE_EXAMPLES_BY_LANGUAGE['en-IN'];
   const isSleeping = dotState === 'sleeping';
@@ -124,6 +128,64 @@ export function PrintedPage({
     () => (storyGraph ? collectCanonicalNames(storyGraph, lockedNameOverrides) : []),
     [storyGraph, lockedNameOverrides]
   );
+
+  // Stabilize the interim partial: keep the common word prefix steady, animate only the tail.
+  const partialSplit = useMemo(
+    () => splitPartialText(partialPrevRef.current, trimmedPartial),
+    [trimmedPartial]
+  );
+  useEffect(() => {
+    partialPrevRef.current = trimmedPartial;
+  }, [trimmedPartial]);
+
+  // Dismiss the lifted character card on the next spoken story line.
+  useEffect(() => {
+    setLiftedName(null);
+  }, [finalLines.length]);
+
+  // Preload representative Latin + Indic fonts for Pretext measurement.
+  useEffect(() => {
+    void ensurePretextFonts();
+  }, []);
+
+  // Keep <html lang> synchronized so Intl.Segmenter / Pretext use the right script rules.
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = explanationLanguage;
+    }
+  }, [explanationLanguage]);
+
+  const liftedCharacter = useMemo(() => {
+    if (!liftedName || !storyGraph) {
+      return null;
+    }
+    const needle = liftedName.trim().toLowerCase();
+    return (
+      storyGraph.characters.find(
+        (c) =>
+          c.canonical_name.trim().toLowerCase() === needle ||
+          c.aliases.some((a) => a.trim().toLowerCase() === needle)
+      ) ?? null
+    );
+  }, [liftedName, storyGraph]);
+
+  // Flow the last paragraph around the lifted card when Pretext is available.
+  const flowedLines = useMemo(() => {
+    if (!liftedCharacter) {
+      return null;
+    }
+    const lastParagraph = paragraphs[paragraphs.length - 1];
+    if (!lastParagraph || lastParagraph.length === 0) {
+      return null;
+    }
+    const text = lastParagraph.map((line) => line.text).join(' ');
+    const lines = layoutAroundObstacle(text, 620, 28, { top: 0, bottom: 96, width: 200 });
+    return lines.length > 0 ? lines : null;
+  }, [liftedCharacter, paragraphs]);
+
+  const handleNameClick = (name: string) => {
+    setLiftedName((prev) => (prev === name ? null : name));
+  };
 
   useEffect(() => {
     if (evidenceLineId) {
@@ -230,6 +292,20 @@ export function PrintedPage({
                               <span
                                 key={`${line.id}-seg-${segIndex}`}
                                 className="printed-page__name"
+                                role="button"
+                                tabIndex={0}
+                                aria-label={`Show who ${segment.text} is`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  handleNameClick(segment.text);
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter' || event.key === ' ') {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    handleNameClick(segment.text);
+                                  }
+                                }}
                               >
                                 {segment.text}
                               </span>
@@ -241,18 +317,64 @@ export function PrintedPage({
                       );
                     })}
                     {isLastParagraph && trimmedPartial.length > 0 ? (
-                      <span className="printed-page__partial">{` ${trimmedPartial}`}</span>
+                      <span className="printed-page__partial">
+                        {partialSplit.stable ? (
+                          <span className="printed-page__partial-stable">
+                            {` ${partialSplit.stable}`}
+                          </span>
+                        ) : null}
+                        {partialSplit.fresh ? (
+                          <span className="printed-page__partial-fresh">
+                            {` ${partialSplit.fresh}`}
+                          </span>
+                        ) : null}
+                      </span>
                     ) : null}
                   </p>
                 );
               })}
               {paragraphs.length === 0 && trimmedPartial.length > 0 ? (
                 <p className="printed-page__paragraph">
-                  <span className="printed-page__partial">{trimmedPartial}</span>
+                  <span className="printed-page__partial">
+                    {partialSplit.stable ? (
+                      <span className="printed-page__partial-stable">{partialSplit.stable}</span>
+                    ) : null}
+                    {partialSplit.fresh ? (
+                      <span className="printed-page__partial-fresh">
+                        {partialSplit.stable ? ` ${partialSplit.fresh}` : partialSplit.fresh}
+                      </span>
+                    ) : null}
+                  </span>
                 </p>
               ) : null}
             </article>
           )}
+
+          {liftedCharacter ? (
+            <aside
+              className="printed-page__lifted-card"
+              role="note"
+              aria-label={`Character card for ${liftedCharacter.canonical_name}`}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <p className="printed-page__lifted-name">
+                {liftedCharacter.canonical_name}
+                {liftedCharacter.uncertain ? ' ?' : ''}
+              </p>
+              <p className="printed-page__lifted-bio">
+                {liftedCharacter.short_bio || 'A figure from the story so far.'}
+              </p>
+              {flowedLines ? (
+                <div className="printed-page__lifted-flow" aria-hidden="true">
+                  {flowedLines.map((line, idx) => (
+                    <span key={idx} className="printed-page__lifted-flow-line">
+                      {line.text}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </aside>
+          ) : null}
         </div>
 
         {connectionNotice ? (

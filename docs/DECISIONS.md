@@ -4,9 +4,9 @@
 - **Decision**: Build for local development first (Vite proxy -> FastAPI); defer hosting selection until closer to 27 Dec 2026.
 - **Why**: Keeps focus on core product quality while leaving the URL layout (`/api/*`, `/ws/*`) ready for single-container deployment later.
 
-## 2026-12-25 — Ephemeral In-Memory Sessions (Supersedes `localStorage` / Personal Book Index)
-- **Decision**: Keep chapters, transcripts, story maps, explanation language, and reader name corrections **in backend process memory only**, keyed by an ephemeral per-tab `session_id` generated with `crypto.getRandomValues`. Do **not** use `localStorage`, `sessionStorage`, `IndexedDB`, cookies, or a server database. Never store audio anywhere. Refreshing the page starts a fresh session.
-- **Why**: Strict privacy and zero-login simplicity with no stale client-side state; supersedes the earlier `localStorage` persistence and Personal Book Index proposals, which were never shipped.
+## 2026-12-25 — Text-Only `localStorage` Persistence + `/api/story/restore` (Supersedes "No Browser Storage")
+- **Decision**: Persist **text-only** chapter state (`finalLines` with `status === 'story'`, `storyGraph`, `lockedNameOverrides`, `explanationLanguage`) in `localStorage` under the versioned key `panna_chapter_v1` (`frontend/src/lib/chapterStorage.ts`). On reopen, `POST /api/story/restore` rehydrates the backend `StoryEngine` session (bounded by the 200-paragraph / 64,000-char caps and rate limits) and Panna speaks a brief spoiler-free "Previously…" recap. Closing the book clears the saved state. **Strict zero-audio-storage invariant preserved**: never store audio buffers, PCM frames, or blobs in `localStorage` or on disk; no `sessionStorage`/`IndexedDB`; no server database.
+- **Why**: Preserves reading continuity across tab reloads and backend restarts/spin-downs while keeping strict privacy and zero-login simplicity. Supersedes the earlier "no browser storage at all" note.
 
 ## 2026-12-25 — Close-Book Flow: Confirm Then 3-Question Recall (Supersedes On-Demand Q&A)
 - **Decision**: On `close`, Panna asks aloud to confirm (`CONFIRM_CLOSE`); declining returns to reading with zero state loss. Confirming enters `RECALL`: `sarvam-105b` generates **3 short spoiler-free recall questions** strictly from `read_paragraphs`, Panna speaks each question, listens to the answer, gives warm 1-sentence feedback, then closes back to the cover. This supersedes the earlier "no forced quiz on close / on-demand Q&A" proposal.

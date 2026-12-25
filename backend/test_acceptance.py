@@ -52,6 +52,7 @@ from story_engine import (
     RECALL_FALLBACK_FEEDBACK,
     SESSION_TTL_SECONDS,
     SUPPORTED_LANGUAGE_LABELS,
+    ReadSentence,
     SessionLimitExceededError,
     StoryEngine,
     _apply_text_overrides,
@@ -144,6 +145,12 @@ def _check_security_and_no_audio(api_key: str | None) -> CheckResult:
             code_only = re.sub(r"//.*?$|/\*.*?\*/", "", text, flags=re.MULTILINE | re.DOTALL)
             if any(tok in code_only for tok in ("AudioBuffer", "Blob(", "ArrayBuffer", "PCM")):
                 issues.append(f"audio/blob persistence token in {file_path.relative_to(REPO_ROOT)}")
+            # Only the two versioned keys are permitted; never store an API key.
+            for key_match in re.findall(r"localStorage\.setItem\(\s*([^,]+),", code_only):
+                if "KEY" not in key_match and "panna_" not in key_match:
+                    issues.append(f"unexpected localStorage key in {file_path.relative_to(REPO_ROOT)}")
+            if re.search(r"api_key|apiKey|SARVAM_API_KEY", code_only):
+                issues.append("API key reference in chapterStorage.ts")
 
     # Check backend/ & repo root (excluding .venv and node_modules) for stray audio files.
     for base in (BACKEND_DIR, FRONTEND_DIR / "src", FRONTEND_DIR / "public"):
@@ -192,10 +199,10 @@ async def _check_3_paragraphs_offline() -> CheckResult:
     engine = StoryEngine()
     sid = "accept-3p"
 
-    async def p1(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def p1(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         assert "NO-SPOILER" in sys_p
         return LlmStoryPatch(
-            characters=[
+            upsert_characters=[
                 StoryCharacter(
                     id="c1",
                     canonical_name="Ravi",
@@ -204,14 +211,14 @@ async def _check_3_paragraphs_offline() -> CheckResult:
                     short_bio="Carries a lantern",
                 )
             ],
-            relationships=[],
-            events=["Ravi entered the lane"],
+            add_relationships=[],
+            add_events=["Ravi entered the lane"],
             summary_lines=["रवि गली में गया।"],
         )
 
-    async def p2(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def p2(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return LlmStoryPatch(
-            characters=[
+            upsert_characters=[
                 StoryCharacter(
                     id="dup_ravi",
                     canonical_name="Ravi",
@@ -227,16 +234,16 @@ async def _check_3_paragraphs_offline() -> CheckResult:
                     short_bio="At the gate",
                 ),
             ],
-            relationships=[
+            add_relationships=[
                 StoryRelationship(**{"from": "dup_ravi", "to": "c2", "label": "met at gate"})
             ],
-            events=["Ravi met Meera"],
+            add_events=["Ravi met Meera"],
             summary_lines=["रवि मीरा से मिला।"],
         )
 
-    async def p3(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def p3(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return LlmStoryPatch(
-            characters=[
+            upsert_characters=[
                 StoryCharacter(
                     id="c1",
                     canonical_name="Ravi",
@@ -252,10 +259,10 @@ async def _check_3_paragraphs_offline() -> CheckResult:
                     short_bio="Took the key",
                 ),
             ],
-            relationships=[
+            add_relationships=[
                 StoryRelationship(**{"from": "c1", "to": "c2", "label": "gave brass key"})
             ],
-            events=["Ravi handed key"],
+            add_events=["Ravi handed key"],
             summary_lines=["रवि ने चाबी दी।"],
         )
 
@@ -279,14 +286,14 @@ async def _check_dialogue_and_language_offline() -> CheckResult:
     engine = StoryEngine()
     sid = "accept-lang"
 
-    async def llm_hi(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def llm_hi(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return LlmStoryPatch(
-            characters=[
+            upsert_characters=[
                 StoryCharacter(id="c1", canonical_name="Ravi", aliases=[], uncertain=False, short_bio="लड़का"),
                 StoryCharacter(id="c2", canonical_name="Meera", aliases=[], uncertain=False, short_bio="दोस्त"),
             ],
-            relationships=[StoryRelationship(**{"from": "c1", "to": "c2", "label": "मदद की"})],
-            events=["रवि ने मदद की"],
+            add_relationships=[StoryRelationship(**{"from": "c1", "to": "c2", "label": "मदद की"})],
+            add_events=["रवि ने मदद की"],
             summary_lines=["रवि ने मीरा की मदद की।"],
         )
 
@@ -300,16 +307,16 @@ async def _check_dialogue_and_language_offline() -> CheckResult:
         )
 
     # Check Tamil redraw preserves exact character IDs and edge pairs.
-    async def llm_ta(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def llm_ta(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return LlmTranslatedGraph(
-            characters=[
+            upsert_characters=[
                 LlmTranslatedCharacter(id="c1", short_bio="சிறுவன்"),
                 LlmTranslatedCharacter(id="c2", short_bio="தோழி"),
             ],
-            relationships=[
+            add_relationships=[
                 LlmTranslatedRelationship(**{"from": "c1", "to": "c2", "label": "உதவி செய்தான்"})
             ],
-            events=["ரவி உதவி செய்தான்"],
+            add_events=["ரவி உதவி செய்தான்"],
             summary_lines=["ரவி மீராவுக்கு உதவினான்."],
         )
 
@@ -364,11 +371,11 @@ async def _check_resilience_offline() -> CheckResult:
     engine = StoryEngine()
     sid = "accept-resilience"
 
-    async def seed(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def seed(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return LlmStoryPatch(
-            characters=[StoryCharacter(id="c1", canonical_name="Ravi", aliases=[], uncertain=False, short_bio="Boy")],
-            relationships=[],
-            events=["Start"],
+            upsert_characters=[StoryCharacter(id="c1", canonical_name="Ravi", aliases=[], uncertain=False, short_bio="Boy")],
+            add_relationships=[],
+            add_events=["Start"],
             summary_lines=["शुरुआत।"],
         )
 
@@ -379,7 +386,7 @@ async def _check_resilience_offline() -> CheckResult:
         attempts["n"] += 1
         return httpx.Response(200, json={"choices": [{"message": {"content": "{broken"}}]})
 
-    async def failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return await sarvam_client.call_sarvam_105b_json(
             api_key="test",
             system_prompt=sys_p,
@@ -437,7 +444,7 @@ async def _check_unknown_session_no_alloc() -> CheckResult:
     eng = StoryEngine()
     sess = eng.get_session("keep-me")
     sess.explanation_language = "ta-IN"
-    sess.read_paragraphs.append("One line.")
+    sess.read_sentences.append(ReadSentence(id="s1", text="One line."))
     old_ts = time.monotonic() - 120.0
     sess.last_accessed = old_ts
     await eng.reset_session_preserve_language("keep-me", keep_language=True)
@@ -527,7 +534,7 @@ async def _check_per_session_caps_and_http_413() -> CheckResult:
     except SessionLimitExceededError:
         para_append_rejected = True
 
-    async def dummy_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def dummy_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         raise AssertionError("LLM must not be called after transcript cap rejection")
 
     para_explain_rejected = False
@@ -598,7 +605,7 @@ async def _check_per_session_caps_and_http_413() -> CheckResult:
     many_rels = [StoryRelationship(**{"from": "c2", "to": "c1", "label": "greeted"})]
     eng.apply_patch(
         sess,
-        LlmStoryPatch(characters=many_chars, relationships=many_rels, events=many_events, summary_lines=["ok"]),
+        LlmStoryPatch(upsert_characters=many_chars, add_relationships=many_rels, add_events=many_events, summary_lines=["ok"]),
     )
     events_cap_ok = len(sess.all_events) == MAX_ALL_EVENTS and sess.all_events[-1] == f"Event {MAX_ALL_EVENTS + 29}"
     chars_cap_ok = len(sess.all_characters) == MAX_ALL_CHARACTERS and "c1" in sess.all_characters
@@ -623,7 +630,7 @@ async def _check_per_session_caps_and_http_413() -> CheckResult:
         "PASS" if ok else "FAIL",
         (
             f"para_413={r_413_para.status_code}, explain_413={r_413_explain.status_code}, "
-            f"events={len(sess.all_events)}/{MAX_ALL_EVENTS}, chars={len(sess.all_characters)}/{MAX_ALL_CHARACTERS}"
+            f"add_events={len(sess.all_events)}/{MAX_ALL_EVENTS}, chars={len(sess.all_characters)}/{MAX_ALL_CHARACTERS}"
         ),
     )
 
@@ -1074,7 +1081,7 @@ async def _check_cr02_session_dos_gaps() -> CheckResult:
     # 2. StoryEngine.fix_name & StoryEngine.who_is must NOT allocate for unknown session_id.
     eng = StoryEngine()
 
-    async def fail_if_called(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def fail_if_called(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         raise AssertionError("LLM must not be called on unknown empty session")
 
     r_who = await eng.who_is("unknown-whois-sess-01", fail_if_called, character_ref="Ravi")
@@ -1214,7 +1221,7 @@ async def _check_cr05_cr06_concurrency() -> CheckResult:
     llm_started = asyncio.Event()
     release_llm = asyncio.Event()
 
-    async def slow_failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def slow_failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         llm_started.set()
         await release_llm.wait()
         raise RuntimeError("simulated upstream failure")
@@ -1239,7 +1246,7 @@ async def _check_cr05_cr06_concurrency() -> CheckResult:
     )
 
     # Also verify explain(new_text=...) failure leaves state untouched.
-    async def immediate_fail_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def immediate_fail_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         raise RuntimeError("simulated failure")
 
     rec_new = await eng.explain(
@@ -1659,7 +1666,7 @@ async def _check_live_11_languages(api_key: str, llm_model: str) -> CheckResult:
     passed_langs: list[str] = []
     failed_langs: list[str] = []
 
-    async def real_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def real_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return await sarvam_client.call_sarvam_105b_json(
             api_key=api_key,
             system_prompt=sys_p,

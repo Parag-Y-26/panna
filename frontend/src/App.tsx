@@ -1,4 +1,5 @@
 import { BookCover } from './components/BookCover';
+import { FlyleafSetup } from './components/FlyleafSetup';
 import { InkDot } from './components/InkDot';
 import { PrintedPage } from './components/PrintedPage';
 import { StoryMap } from './components/StoryMap';
@@ -17,14 +18,28 @@ export function App() {
     connectionNotice,
     evidenceLineId,
     lockedNameOverrides,
+    companionName,
     openCover,
     handlePageTap,
+    onFlyleafConfigured,
+    openFlyleaf,
+    cancelFlyleaf,
   } = usePannaMachine();
 
   return (
     <div className="panna-shell">
       {view === 'cover' ? (
-        <BookCover onOpen={openCover} />
+        <BookCover
+          onOpen={openCover}
+          companionName={companionName}
+          onEditFlyleaf={openFlyleaf}
+        />
+      ) : view === 'flyleaf' ? (
+        <FlyleafSetup
+          initialCompanionName={companionName}
+          onConfigured={onFlyleafConfigured}
+          onCancel={cancelFlyleaf}
+        />
       ) : (
         <>
           <InkDot state={dotState} />

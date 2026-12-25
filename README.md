@@ -23,7 +23,7 @@ Read this aloud on the live link (no physical book needed). It exercises English
 - Say **"Wait, what just happened?"** → the page morphs into the SVG story map and Panna speaks a spoiler-free summary.
 - Say **"Tamil mein batao"** → the map redraws in Tamil script.
 - Say **"Raavi, not Ravi"** → the map updates, the name locks, and Panna speaks a short confirmation.
-- Say **"What does lantern mean?"** → Panna speaks a one-sentence contextual meaning (Mayura translate + 105B).
+- Say **"What does lantern mean?"** → Panna speaks a one-sentence contextual meaning (105B, with Mayura translate as fallback).
 - Say **"Close the book"** → Panna confirms aloud, then asks 3 recall questions; a wrong answer flips back to the page and washes the exact evidence sentence in vermilion ink.
 
 ---
@@ -35,7 +35,7 @@ Read this aloud on the live link (no physical book needed). It exercises English
 | Live speech-to-text | `saaras:v4` (Realtime WS) | `language_code=auto`, `mode=codemix`, `sample_rate=16000`, `encoding=linear16`, dynamic `keyterms` via `config.update` |
 | Intent routing | `sarvam-prism` (`POST /v2/systemone`) | 9 strict intents, 11 languages + `unsupported`, per-intent thresholds (`close=0.85`, others `0.70`) |
 | Story graph, recall & word meaning | `sarvam-105b` (`POST /v2/chat/completions`) | Strict `json_schema` output, `reasoning_effort: null`, retry-once, no-spoiler prompts, locked reader name overrides |
-| Word translation | `mayura:v1` (`POST /translate`) | Contextual word-meaning lookup in `explanationLanguage` |
+| Word translation (fallback) | `mayura:v1` (`POST /translate`) | Error-fallback translation for `define_word` when `sarvam-105b` fails |
 | Spoken voice output | `bulbul:v4-flash` (`POST /text-to-speech/stream`) | Streaming MP3 (`enable_preprocessing: true`), per-language narration personas, `od-IN` for Odia |
 
 ---

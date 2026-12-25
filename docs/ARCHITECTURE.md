@@ -6,13 +6,14 @@
   - Stateless relative to chapters and audio: never stores user audio on disk, no database.
   - Runtime dependencies are pinned in `backend/requirements.lock`; dev/test tools live in `backend/requirements-dev.txt`.
 - **Frontend**: Vite + React + TypeScript (`strict: true`) + CSS tokens (zero heavy UI libraries, zero charting/diagram frameworks).
-  - Holds transcripts, story graph, and session state in memory only. **Zero `localStorage` / `sessionStorage` / `IndexedDB`** — sessions are ephemeral and keyed by a per-tab `session_id` generated with `crypto.getRandomValues`.
+  - Holds transcripts, story graph, and session state in memory, and persists **text-only** chapter state (`finalLines` with `status === 'story'`, `storyGraph`, `lockedNameOverrides`, `explanationLanguage`) in `localStorage` under the versioned key `panna_chapter_v1` (see `frontend/src/lib/chapterStorage.ts`). **Never** stores audio buffers, PCM frames, or blobs in `localStorage` or on disk; no `sessionStorage`/`IndexedDB`. Sessions are keyed by a per-tab `session_id` generated with `crypto.getRandomValues`; on reopen, `POST /api/story/restore` rehydrates the backend session and Panna speaks a brief "Previously…" recap.
   - Captures mic audio at 16 kHz mono signed 16-bit PCM (little-endian) via `AudioWorklet` (with `ScriptProcessorNode` fallback) and streams binary frames over WebSocket to FastAPI.
 - **Sarvam AI Products (all shipped)**:
   1. `saaras:v4` realtime WebSocket — live speech-to-text (`language_code=auto`, `mode=codemix`, dynamic `keyterms`).
   2. `sarvam-prism` (`POST /v2/systemone`) — fast typed intent routing and option picking.
-  3. `sarvam-105b` (chat completions, strict JSON output) — incremental story map updates, name extraction/corrections, 11-language redraw, 3-question recall generation & feedback.
-  4. `bulbul:v4-flash` (`POST /text-to-speech`) — spoken audio in 11 languages, in-memory WAV only.
+  3. `sarvam-105b` (chat completions, strict JSON output) — incremental story map updates, name extraction/corrections, 11-language redraw, 3-question recall generation & feedback, contextual word meanings.
+  4. `bulbul:v4-flash` (`POST /text-to-speech/stream`) — streaming spoken audio in 11 languages (in-memory only).
+  5. `mayura:v1` (`POST /translate`) — error-fallback translation for `define_word` when `sarvam-105b` fails.
 
 ## 2. Folder Structure (Flat Layout)
 

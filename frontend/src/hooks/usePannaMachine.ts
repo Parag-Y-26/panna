@@ -19,8 +19,11 @@ import type {
   TranscriptLine,
 } from '../types/panna';
 import {
+  clearChapterState,
   loadChapterState,
+  loadReaderProfile,
   saveChapterState,
+  saveReaderProfile,
 } from '../lib/chapterStorage';
 import { useAudioStream } from './useAudioStream';
 
@@ -89,6 +92,11 @@ const FIX_NAME_CONFIRMATION_PREFIX: Record<ExplanationLanguage, string> = {
   'te-IN': 'సరే — ',
   'en-IN': 'Got it — ',
 };
+
+/** Confirmed story lines only (drops transient pending/fading voice commands). */
+export function storyLinesFromSaved(lines: TranscriptLine[]): TranscriptLine[] {
+  return lines.filter((line) => line.status === 'story');
+}
 
 /** Extract the target word from a spoken "what does X mean?" style utterance. */
 export function extractWordToDefine(utterance: string): string {
@@ -159,10 +167,14 @@ interface PannaState {
   focusedExplanation: string | null;
   connectionNotice: string | null;
   evidenceLineId: string | null;
+  lockedNameOverrides: Record<string, string>;
+  companionName: string;
 }
 
 export type PannaAction =
   | { type: 'OPEN_COVER' }
+  | { type: 'OPEN_FLYLEAF' }
+  | { type: 'SET_COMPANION_NAME'; name: string }
   | { type: 'CLOSE_TO_COVER' }
   | { type: 'SET_VIEW'; view: PannaView }
   | { type: 'PARTIAL_TEXT'; text: string }
@@ -172,6 +184,7 @@ export type PannaAction =
   | { type: 'SET_APP_STATE'; appState: AppStateName; dotState?: DotState }
   | { type: 'SET_EXPLANATION_LANGUAGE'; language: ExplanationLanguage }
   | { type: 'SET_STORY_GRAPH'; graph: StoryGraph }
+  | { type: 'SET_LOCKED_OVERRIDES'; overrides: Record<string, string> }
   | { type: 'SET_FOCUS'; characterId: string | null; explanation: string | null }
   | { type: 'SET_DOT'; dotState: DotState }
   | { type: 'SLEEP' }
@@ -179,7 +192,7 @@ export type PannaAction =
   | { type: 'INTERRUPT_TO_READING' }
   | { type: 'SET_NOTICE'; notice: string | null }
   | { type: 'SET_EVIDENCE_LINE'; lineId: string | null }
-  | { type: 'RESTORE_CHAPTER'; finalLines: TranscriptLine[]; storyGraph: StoryGraph; explanationLanguage: ExplanationLanguage }
+  | { type: 'RESTORE_CHAPTER'; finalLines: TranscriptLine[]; storyGraph: StoryGraph; explanationLanguage: ExplanationLanguage; lockedNameOverrides?: Record<string, string> }
   | { type: 'STATUS_CONNECTED' };
 
 export const INITIAL_STATE: PannaState = {
@@ -194,6 +207,8 @@ export const INITIAL_STATE: PannaState = {
   focusedExplanation: null,
   connectionNotice: null,
   evidenceLineId: null,
+  companionName: 'Panna',
+  lockedNameOverrides: {},
 };
 
 function createSessionId(): string {
@@ -223,20 +238,22 @@ export function shouldFoldMapOnTap(view: PannaView, dotState: DotState): boolean
 
 /**
  * Pick the evidence line id to wash when a recall answer is missed.
- * Returns null unless the answer was incorrect and the index maps to a real line.
+ * Matches by stable sentence id (`line.id === evidence_sentence_id`) only when the
+ * answer was incorrect, avoiding positional drift from pending/fading lines.
  */
 export function selectEvidenceLineId(
-  feedback: { correct?: boolean; evidence_sentence_index?: number | null },
+  feedback: { correct?: boolean; evidence_sentence_id?: string | null },
   finalLines: TranscriptLine[]
 ): string | null {
   if (feedback.correct !== false) {
     return null;
   }
-  const idx = feedback.evidence_sentence_index;
-  if (typeof idx !== 'number' || idx < 0 || idx >= finalLines.length) {
+  const sentenceId = feedback.evidence_sentence_id;
+  if (typeof sentenceId !== 'string' || !sentenceId) {
     return null;
   }
-  return finalLines[idx]?.id ?? null;
+  const match = finalLines.find((line) => line.id === sentenceId);
+  return match ? match.id : null;
 }
 
 export function pannaReducer(state: PannaState, action: PannaAction): PannaState {
@@ -249,10 +266,21 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         dotState: 'listening',
         connectionNotice: null,
       };
+    case 'OPEN_FLYLEAF':
+      return {
+        ...state,
+        view: 'flyleaf',
+      };
+    case 'SET_COMPANION_NAME':
+      return {
+        ...state,
+        companionName: action.name,
+      };
     case 'CLOSE_TO_COVER':
       return {
         ...INITIAL_STATE,
         explanationLanguage: state.explanationLanguage,
+        companionName: state.companionName,
       };
     case 'SET_VIEW':
       return {
@@ -312,6 +340,11 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         ...state,
         storyGraph: action.graph,
       };
+    case 'SET_LOCKED_OVERRIDES':
+      return {
+        ...state,
+        lockedNameOverrides: action.overrides,
+      };
     case 'SET_FOCUS':
       return {
         ...state,
@@ -367,6 +400,7 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         explanationLanguage: action.explanationLanguage,
         finalLines: action.finalLines,
         storyGraph: action.storyGraph,
+        lockedNameOverrides: action.lockedNameOverrides ?? {},
         partialText: '',
         focusedCharacterId: null,
         focusedExplanation: null,
@@ -473,11 +507,15 @@ export interface UsePannaMachineResult {
   connectionNotice: string | null;
   evidenceLineId: string | null;
   lockedNameOverrides: Record<string, string>;
+  companionName: string;
   silenceMs: number;
   openCover: () => void;
   handlePageTap: () => void;
   triggerExplain: () => Promise<void>;
   updateKeyterms: (terms: string[]) => void;
+  onFlyleafConfigured: (companionName: string) => void;
+  openFlyleaf: () => void;
+  cancelFlyleaf: () => void;
 }
 
 export function usePannaMachine(): UsePannaMachineResult {
@@ -492,6 +530,8 @@ export function usePannaMachine(): UsePannaMachineResult {
   const turnInFlightRef = useRef(false);
   const appStateRef = useRef<AppStateName>('READING');
   const storyHistoryRef = useRef<string[]>([]);
+  const sessionConfiguredRef = useRef<boolean>(true);
+  const companionNameRef = useRef<string>('Panna');
 
   // Half-duplex TTS abort & recall session state (kept in refs to avoid stale closures).
   const speechAbortRef = useRef<AbortController | null>(null);
@@ -502,6 +542,12 @@ export function usePannaMachine(): UsePannaMachineResult {
   const lockedOverridesRef = useRef<Record<string, string>>({});
   const pronunciationHintsRef = useRef<Record<string, string>>({});
   const restoredRef = useRef(false);
+
+  // Keep the ref synced with reducer state so async callbacks read the latest overrides.
+  const syncLockedOverrides = useCallback((overrides: Record<string, string>) => {
+    lockedOverridesRef.current = overrides;
+    dispatch({ type: 'SET_LOCKED_OVERRIDES', overrides });
+  }, []);
 
   const stateRef = useRef<PannaState>(state);
   stateRef.current = state;
@@ -567,6 +613,34 @@ export function usePannaMachine(): UsePannaMachineResult {
     };
   }, []);
 
+  // On mount: load the saved companion name and check whether a Sarvam key is configured.
+  useEffect(() => {
+    const profile = loadReaderProfile();
+    companionNameRef.current = profile.companionName;
+    dispatch({ type: 'SET_COMPANION_NAME', name: profile.companionName });
+    if (typeof document !== 'undefined') {
+      document.title = `${profile.companionName} · पन्ना`;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await fetch('/api/session/status');
+        if (!response.ok) {
+          return;
+        }
+        const body = (await response.json()) as { configured?: boolean };
+        if (!cancelled && mountedRef.current) {
+          sessionConfiguredRef.current = Boolean(body.configured);
+        }
+      } catch {
+        // If status check fails, assume configured so the app remains usable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Persist text-only chapter state (never audio) whenever it changes.
   useEffect(() => {
     if (state.view === 'cover' && state.finalLines.length === 0 && state.storyGraph.characters.length === 0) {
@@ -576,10 +650,16 @@ export function usePannaMachine(): UsePannaMachineResult {
       version: 1,
       finalLines: state.finalLines,
       storyGraph: state.storyGraph,
-      lockedNameOverrides: lockedOverridesRef.current,
+      lockedNameOverrides: state.lockedNameOverrides,
       explanationLanguage: state.explanationLanguage,
     });
-  }, [state.finalLines, state.storyGraph, state.explanationLanguage, state.view]);
+  }, [
+    state.finalLines,
+    state.storyGraph,
+    state.lockedNameOverrides,
+    state.explanationLanguage,
+    state.view,
+  ]);
 
   const cancelActiveSpeech = useCallback(() => {
     speechSeqRef.current += 1;
@@ -687,6 +767,8 @@ export function usePannaMachine(): UsePannaMachineResult {
     recallQuestionsRef.current = [];
     recallIndexRef.current = 0;
     recallClosingRef.current = '';
+    // Closing the book deletes saved chapter state so a refresh never resurrects it.
+    clearChapterState();
     try {
       await postJson<unknown>('/api/story/reset', {
         session_id: sessionIdRef.current,
@@ -859,7 +941,7 @@ export function usePannaMachine(): UsePannaMachineResult {
         return;
       }
       dispatch({ type: 'SET_STORY_GRAPH', graph: explainRes.story_graph });
-      lockedOverridesRef.current = explainRes.locked_name_overrides ?? {};
+      syncLockedOverrides(explainRes.locked_name_overrides ?? {});
       dispatch({ type: 'SET_VIEW', view: 'map' });
       // Backend is the single authority for live WS keyterms push; keep local copy for future reconnects only.
       if (explainRes.keyterms.length > 0) {
@@ -896,7 +978,7 @@ export function usePannaMachine(): UsePannaMachineResult {
         });
       }
     }
-  }, [isSessionActive, speakText]);
+  }, [isSessionActive, speakText, syncLockedOverrides]);
 
   const triggerExplain = useCallback(
     () => enqueueRouteTask((gen) => runExplain(gen)),
@@ -953,7 +1035,7 @@ export function usePannaMachine(): UsePannaMachineResult {
             }
             dispatch({ type: 'SET_EXPLANATION_LANGUAGE', language: langRes.explanation_language });
             dispatch({ type: 'SET_STORY_GRAPH', graph: langRes.story_graph });
-            lockedOverridesRef.current = langRes.locked_name_overrides ?? {};
+            syncLockedOverrides(langRes.locked_name_overrides ?? {});
             dispatch({ type: 'SET_NOTICE', notice: langRes.warning ?? null });
             if (langRes.story_graph.characters.length > 0 && stateRef.current.view === 'map') {
               dispatch({ type: 'SET_VIEW', view: 'map' });
@@ -1049,7 +1131,7 @@ export function usePannaMachine(): UsePannaMachineResult {
               return;
             }
             dispatch({ type: 'SET_STORY_GRAPH', graph: fixRes.story_graph });
-            lockedOverridesRef.current = fixRes.locked_name_overrides ?? {};
+            syncLockedOverrides(fixRes.locked_name_overrides ?? {});
             if (fixRes.corrected_name && fixRes.pronunciation_hint) {
               pronunciationHintsRef.current = {
                 ...pronunciationHintsRef.current,
@@ -1127,7 +1209,7 @@ export function usePannaMachine(): UsePannaMachineResult {
           return;
       }
     },
-    [cancelActiveSpeech, isSessionActive, runExplain, setAppStateSync, speakText]
+    [cancelActiveSpeech, isSessionActive, runExplain, setAppStateSync, speakText, syncLockedOverrides]
   );
 
   const classifyAndRoute = useCallback(
@@ -1224,6 +1306,7 @@ export function usePannaMachine(): UsePannaMachineResult {
             session_id: sessionIdRef.current,
             text: line.text,
             pause_ms: line.pauseMs,
+            sentence_id: line.id,
           });
         } catch (err) {
           debugLog('[panna:paragraph:error]', err);
@@ -1471,6 +1554,11 @@ export function usePannaMachine(): UsePannaMachineResult {
   audioRef.current = audio;
 
   const openCover = useCallback(() => {
+    // First run without a configured Sarvam key: turn onto the Ex Libris flyleaf.
+    if (!sessionConfiguredRef.current) {
+      dispatch({ type: 'OPEN_FLYLEAF' });
+      return;
+    }
     sessionGenRef.current += 1;
     routeQueueRef.current = Promise.resolve();
     turnInFlightRef.current = false;
@@ -1483,20 +1571,25 @@ export function usePannaMachine(): UsePannaMachineResult {
     restoredRef.current = true;
 
     if (saved && (saved.finalLines.length > 0 || saved.storyGraph.characters.length > 0)) {
+      const storyLines = storyLinesFromSaved(saved.finalLines);
+      // Repopulate Prism context so the first utterances after reload see real history.
+      storyHistoryRef.current = storyLines.map((line) => line.text);
       lockedOverridesRef.current = saved.lockedNameOverrides;
       dispatch({
         type: 'RESTORE_CHAPTER',
-        finalLines: saved.finalLines,
+        finalLines: storyLines,
         storyGraph: saved.storyGraph,
         explanationLanguage: saved.explanationLanguage,
+        lockedNameOverrides: saved.lockedNameOverrides,
       });
-      void audio.start();
+      void audio.start([companionNameRef.current]);
       void (async () => {
         try {
           await postJson<unknown>('/api/story/restore', {
             session_id: sessionIdRef.current,
             explanation_language: saved.explanationLanguage,
-            read_paragraphs: saved.finalLines.map((line) => line.text),
+            read_paragraphs: storyLines.map((line) => line.text),
+            sentence_ids: storyLines.map((line) => line.id),
             story_graph: saved.storyGraph,
             locked_name_overrides: saved.lockedNameOverrides,
           });
@@ -1515,8 +1608,39 @@ export function usePannaMachine(): UsePannaMachineResult {
     }
 
     dispatch({ type: 'OPEN_COVER' });
-    void audio.start();
+    void audio.start([companionNameRef.current]);
   }, [audio, isSessionActive, speakText]);
+
+  const openFlyleaf = useCallback(() => {
+    dispatch({ type: 'OPEN_FLYLEAF' });
+  }, []);
+
+  const cancelFlyleaf = useCallback(() => {
+    dispatch({ type: 'SET_VIEW', view: 'cover' });
+  }, []);
+
+  const onFlyleafConfigured = useCallback(
+    (companionName: string) => {
+      const cleaned = companionName.trim().slice(0, 32) || 'Panna';
+      sessionConfiguredRef.current = true;
+      companionNameRef.current = cleaned;
+      saveReaderProfile(cleaned);
+      dispatch({ type: 'SET_COMPANION_NAME', name: cleaned });
+      if (typeof document !== 'undefined') {
+        document.title = `${cleaned} · पन्ना`;
+      }
+      // Continue into the reading page and open the mic stream.
+      sessionGenRef.current += 1;
+      routeQueueRef.current = Promise.resolve();
+      turnInFlightRef.current = false;
+      explainingRef.current = false;
+      appStateRef.current = 'READING';
+      storyHistoryRef.current = [];
+      dispatch({ type: 'OPEN_COVER' });
+      void audio.start([cleaned]);
+    },
+    [audio]
+  );
 
   const handlePageTap = useCallback(() => {
     const current = stateRef.current;
@@ -1582,11 +1706,15 @@ export function usePannaMachine(): UsePannaMachineResult {
     focusedExplanation: state.focusedExplanation,
     connectionNotice: state.connectionNotice,
     evidenceLineId: state.evidenceLineId,
-    lockedNameOverrides: lockedOverridesRef.current,
+    lockedNameOverrides: state.lockedNameOverrides,
+    companionName: state.companionName,
     silenceMs: audio.silenceMs,
     openCover,
     handlePageTap,
     triggerExplain,
     updateKeyterms: audio.syncLocalKeyterms,
+    onFlyleafConfigured,
+    openFlyleaf,
+    cancelFlyleaf,
   };
 }

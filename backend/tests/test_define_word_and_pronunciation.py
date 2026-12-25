@@ -29,10 +29,75 @@ def test_apply_pronunciation_hints_noop_without_hints() -> None:
     assert sarvam_client.apply_pronunciation_hints("Hello", None) == "Hello"
 
 
+@pytest.mark.asyncio
+async def test_synthesize_speech_stream_chunks_long_text_under_upstream_limit() -> None:
+    """Long text (>3,500 chars) must be split into <=2,400-char upstream requests."""
+    long_text = ("Sentence one. " * 400)[:5000]
+    assert len(long_text) > 3500
+
+    sent_payloads: list[dict] = []
+
+    class _FakeResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self):
+            yield b"mp3-chunk"
+
+    class _FakeClient:
+        def stream(self, method, url, **kwargs):
+            sent_payloads.append(kwargs["json"])
+            return _FakeResponse()
+
+    chunks = []
+    async for chunk in sarvam_client.synthesize_speech_stream(
+        api_key="test-key",
+        text=long_text,
+        language_code="hi-IN",
+        client=_FakeClient(),  # type: ignore[arg-type]
+    ):
+        chunks.append(chunk)
+
+    assert len(sent_payloads) >= 2
+    assert all(len(payload["text"]) <= sarvam_client.SARVAM_TTS_MAX_CHARS for payload in sent_payloads)
+    assert all(len(payload["text"]) <= 3500 for payload in sent_payloads)
+    assert len(chunks) == len(sent_payloads)
+
+
 def test_define_word_intent_is_registered() -> None:
     assert "define_word" in sarvam_client.ALLOWED_INTENTS
     assert "define_word" in sarvam_client.INTENT_CRITERIA
     assert "define_word" in sarvam_client.INTENT_THRESHOLDS
+
+
+@pytest.mark.asyncio
+async def test_define_word_falls_back_to_translate_when_llm_fails() -> None:
+    engine = StoryEngine()
+    sid = "define-word-fallback-01"
+    await engine.append_paragraph(sid, "Ravi held a small lantern in the fog.")
+
+    async def failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
+        raise RuntimeError("llm down")
+
+    async def fake_translate(word: str, target_language: str) -> str:
+        assert word == "lantern"
+        assert target_language == "hi-IN"
+        return "लालटेन"
+
+    result = await engine.define_word(
+        sid,
+        failing_llm,
+        word="lantern",
+        utterance="What does lantern mean?",
+        translate_fn=fake_translate,
+    )
+    assert result.meaning == "लालटेन"
+    assert result.recovered_from_error is True
 
 
 @pytest.mark.asyncio
@@ -41,7 +106,7 @@ async def test_define_word_returns_contextual_meaning() -> None:
     sid = "define-word-session-01"
     await engine.append_paragraph(sid, "Ravi held a small lantern in the fog.")
 
-    async def llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         assert "lantern" in usr
         return LlmWordMeaning(meaning="Lantern means a small lamp that gives light.")
 
@@ -57,7 +122,7 @@ async def test_fix_name_returns_pronunciation_hint() -> None:
     sid = "fix-name-hint-0001"
     await engine.append_paragraph(sid, "Ravi walked.")
 
-    async def llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         assert "pronunciation_hint" in sys_p
         return LlmFixNameResult(
             old_name="Ravi",

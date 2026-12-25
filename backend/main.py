@@ -20,6 +20,12 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
+from config import (
+    cookie_name_for_env,
+    cookie_secure_for_env,
+    decrypt_api_key,
+    encrypt_api_key,
+)
 from fastapi import (
     FastAPI,
     Header,
@@ -33,7 +39,9 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from sarvam_client import (
+    BULBUL_SPEAKERS_BY_LANGUAGE,
     SARVAM_STT_MODEL,
+    SARVAM_TTS_DEFAULT_SPEAKER,
     BackendSettings,
     SaarasRealtimeProxy,
     SarvamApiError,
@@ -43,8 +51,12 @@ from sarvam_client import (
     classify_close_confirmation,
     classify_intent,
     create_shared_http_client,
+    get_cached_static_tts,
     load_settings,
+    put_cached_static_tts,
     synthesize_speech_stream,
+    translate_text,
+    validate_sarvam_key,
 )
 from schemas import (
     ConfirmCloseRequest,
@@ -62,6 +74,8 @@ from schemas import (
     RecallFeedbackResponse,
     RecallStartRequest,
     RecallStartResponse,
+    SessionConfigureRequest,
+    SessionStatusResponse,
     StatusEvent,
     StoryExplainRequest,
     StoryExplainResponse,
@@ -81,9 +95,39 @@ from schemas import (
 )
 from starlette.datastructures import MutableHeaders
 from story_engine import (
+    POLITE_UNSUPPORTED_MESSAGES,
+    RECALL_COMPLETE_MESSAGES,
+    RECALL_FALLBACK_FEEDBACK,
+    RECALL_NO_STORY_MESSAGES,
     SUPPORTED_LANGUAGE_LABELS,
     SessionLimitExceededError,
     StoryEngine,
+)
+
+# Fixed static system phrases eligible for the in-memory TTS cache (never user story content).
+CLOSE_CONFIRM_PROMPTS: dict[str, str] = {
+    "hi-IN": "क्या आज के लिए किताब बंद कर दें?",
+    "bn-IN": "আজকের জন্য বইটা কি বন্ধ করব?",
+    "gu-IN": "શું આજ માટે પુસ્તક બંધ કરી દઈએ?",
+    "kn-IN": "ಇಂದಿಗೆ ಪುಸ್ತಕವನ್ನು ಮುಚ್ಚೋಣವೇ?",
+    "ml-IN": "ഇന്നത്തേക്ക് പുസ്തകം അടയ്ക്കണോ?",
+    "mr-IN": "आजसाठी पुस्तक बंद करूया का?",
+    "od-IN": "ଆଜି ପାଇଁ ବହିଟି ବନ୍ଦ କରିବି କି?",
+    "pa-IN": "ਕੀ ਅੱਜ ਲਈ ਕਿਤਾਬ ਬੰਦ ਕਰ ਦੇਈਏ?",
+    "ta-IN": "இன்றைக்குப் புத்தகத்தை மூடலாமா?",
+    "te-IN": "ఈరోజుకు పుస్తకం మూసేద్దామా?",
+    "en-IN": "Should I close the book for today?",
+}
+STATIC_TTS_PHRASES: frozenset[str] = frozenset(
+    phrase
+    for mapping in (
+        CLOSE_CONFIRM_PROMPTS,
+        POLITE_UNSUPPORTED_MESSAGES,
+        RECALL_COMPLETE_MESSAGES,
+        RECALL_FALLBACK_FEEDBACK,
+        RECALL_NO_STORY_MESSAGES,
+    )
+    for phrase in mapping.values()
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -404,17 +448,62 @@ def _require_session_id(raw: str | None) -> str:
     return cleaned
 
 
-def _require_api_key() -> tuple[str, Any]:
+def _byok_cookie_name(current: BackendSettings) -> str:
+    return cookie_name_for_env(current.env)
+
+
+def _has_byok_cookie(request_or_ws: Request | WebSocket, current: BackendSettings) -> bool:
+    """True when the request carries a valid decryptable BYOK cookie."""
+    raw_cookie = request_or_ws.cookies.get(_byok_cookie_name(current))
+    return bool(raw_cookie and decrypt_api_key(raw_cookie))
+
+
+def _resolve_api_key(
+    request_or_ws: Request | WebSocket, current: BackendSettings
+) -> tuple[str | None, str]:
+    """Resolve the Sarvam key: (1) decrypted BYOK cookie, (2) server env fallback.
+
+    Returns (api_key_or_none, source) where source is "cookie" | "server_env" | "none".
+    """
+    cookie_name = _byok_cookie_name(current)
+    raw_cookie = request_or_ws.cookies.get(cookie_name)
+    if raw_cookie:
+        decrypted = decrypt_api_key(raw_cookie)
+        if decrypted:
+            return decrypted, "cookie"
+    if current.has_api_key and current.sarvam_api_key:
+        return current.sarvam_api_key, "server_env"
+    return None, "none"
+
+
+def _require_api_key(
+    request_or_ws: Request | WebSocket | None = None,
+) -> tuple[str, Any, bool]:
+    """Return (api_key, settings, is_byok). Raises 503 when no key is available."""
     current = load_settings()
-    if not current.has_api_key or current.sarvam_api_key is None:
+    if request_or_ws is not None:
+        api_key, source = _resolve_api_key(request_or_ws, current)
+    else:
+        api_key = current.sarvam_api_key if current.has_api_key else None
+        source = "server_env" if api_key else "none"
+    if not api_key:
         raise HTTPException(
             status_code=503,
             detail={
                 "code": "missing_api_key",
-                "message": "SARVAM_API_KEY is not configured in backend/.env.",
+                "message": "SARVAM_API_KEY is not configured. Add your key on the flyleaf or in backend/.env.",
             },
         )
-    return current.sarvam_api_key, current
+    return api_key, current, source == "cookie"
+
+
+def _effective_global_limit(
+    request: Request, current: BackendSettings, *, is_byok: bool, kind: str
+) -> int | None:
+    """BYOK requests bypass the shared hackathon global cap (per-IP limits still apply)."""
+    if is_byok:
+        return None
+    return current.rate_limit_llm_global if kind == "llm" else current.rate_limit_tts_global
 
 
 def _make_llm_caller(api_key: str, model: str, http_client: httpx.AsyncClient | None = None):
@@ -424,6 +513,8 @@ def _make_llm_caller(api_key: str, model: str, http_client: httpx.AsyncClient | 
         schema_name: str,
         json_schema: dict[str, Any],
         response_model: type[TModel],
+        *,
+        max_tokens: int | None = None,
     ) -> TModel:
         return await call_sarvam_105b_json(
             api_key=api_key,
@@ -434,6 +525,7 @@ def _make_llm_caller(api_key: str, model: str, http_client: httpx.AsyncClient | 
             response_model=response_model,
             model=model,
             client=http_client,
+            max_tokens=max_tokens,
         )
 
     return _caller
@@ -469,17 +561,78 @@ async def get_health() -> HealthResponse:
     )
 
 
+@app.get("/api/session/status", response_model=SessionStatusResponse)
+async def get_session_status(http_request: Request) -> SessionStatusResponse:
+    """Report whether a Sarvam key is configured and where it came from (never the key)."""
+    current = load_settings()
+    api_key, source = _resolve_api_key(http_request, current)
+    return SessionStatusResponse(configured=bool(api_key), source=source)  # type: ignore[arg-type]
+
+
+@app.post("/api/session/configure", response_model=SessionStatusResponse)
+async def post_session_configure(
+    http_request: Request, request: SessionConfigureRequest
+) -> Response:
+    """Validate a reader-supplied Sarvam key live, then store it in an encrypted HttpOnly cookie."""
+    current = load_settings()
+    _enforce_rate_limit(
+        http_request,
+        "configure",
+        per_ip_limit=current.rate_limit_reset_per_ip,
+        global_limit=current.rate_limit_reset_global,
+    )
+    api_key = request.api_key.strip()
+    try:
+        await validate_sarvam_key(api_key, client=_get_http_client(http_request))
+    except SarvamApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+    cookie_name = _byok_cookie_name(current)
+    secure = cookie_secure_for_env(current.env)
+    response = Response(
+        content=SessionStatusResponse(configured=True, source="cookie").model_dump_json(),
+        media_type="application/json",
+    )
+    response.set_cookie(
+        key=cookie_name,
+        value=encrypt_api_key(api_key),
+        httponly=True,
+        samesite="strict",
+        secure=secure,
+        path="/",
+        max_age=60 * 60 * 24 * 30,
+    )
+    return response
+
+
+@app.delete("/api/session/configure", response_model=SessionStatusResponse)
+async def delete_session_configure(http_request: Request) -> Response:
+    """Clear the BYOK cookie."""
+    current = load_settings()
+    cookie_name = _byok_cookie_name(current)
+    response = Response(
+        content=SessionStatusResponse(configured=False, source="none").model_dump_json(),
+        media_type="application/json",
+    )
+    response.delete_cookie(key=cookie_name, path="/")
+    return response
+
+
 @app.post("/api/intent", response_model=IntentResponse)
 async def post_intent(http_request: Request, request: IntentRequest) -> IntentResponse:
     """Classify one finalized utterance via sarvam-prism with 0.7 threshold fallback."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
     session = story_engine.peek_session(session_id)
 
@@ -508,6 +661,7 @@ async def post_intent(http_request: Request, request: IntentRequest) -> IntentRe
             threshold=current.intent_confidence_threshold,
             model=current.sarvam_prism_model,
             client=_get_http_client(http_request),
+            companion_name=request.companion_name,
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -533,7 +687,9 @@ async def post_story_paragraph(http_request: Request, request: StoryParagraphReq
         per_ip_limit=current.rate_limit_new_session_per_ip,
     )
     try:
-        return await story_engine.append_paragraph(session_id, request.text)
+        return await story_engine.append_paragraph(
+            session_id, request.text, sentence_id=request.sentence_id
+        )
     except SessionLimitExceededError as exc:
         raise HTTPException(
             status_code=413,
@@ -582,7 +738,7 @@ async def post_story_language(http_request: Request, request: StoryLanguageReque
             )
         return await story_engine.change_language(session_id, requested, llm_json_fn=None)
 
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         return await story_engine.change_language(session_id, requested, llm_json_fn=llm_caller)
@@ -613,13 +769,14 @@ async def get_story_state(
 async def post_story_explain(http_request: Request, request: StoryExplainRequest) -> StoryExplainResponse:
     """Incrementally update the story graph using only newly read text."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
     _enforce_new_session_limit(
         http_request,
@@ -633,6 +790,7 @@ async def post_story_explain(http_request: Request, request: StoryExplainRequest
             llm_caller,
             new_text=request.new_text,
             explanation_language=request.explanation_language,
+            companion_name=request.companion_name,
         )
     except SessionLimitExceededError as exc:
         raise HTTPException(
@@ -654,21 +812,23 @@ async def post_story_explain(http_request: Request, request: StoryExplainRequest
 async def post_story_who_is(http_request: Request, request: StoryWhoIsRequest) -> StoryWhoIsResponse:
     """Explain one character strictly using text read aloud so far."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
+    llm_caller = _make_llm_caller(api_key, current.sarvam_fast_chat_model, _get_http_client(http_request))
     try:
         return await story_engine.who_is(
             session_id,
             llm_caller,
             character_ref=request.character,
             utterance=request.utterance,
+            companion_name=request.companion_name,
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -681,15 +841,16 @@ async def post_story_who_is(http_request: Request, request: StoryWhoIsRequest) -
 async def post_story_fix_name(http_request: Request, request: StoryFixNameRequest) -> StoryFixNameResponse:
     """Extract corrected name, lock override permanently, and push updated STT keyterms."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
+    llm_caller = _make_llm_caller(api_key, current.sarvam_fast_chat_model, _get_http_client(http_request))
     try:
         result = await story_engine.fix_name(
             session_id,
@@ -715,6 +876,7 @@ async def post_story_fix_name(http_request: Request, request: StoryFixNameReques
 async def post_tts(http_request: Request, request: TtsRequest) -> Response:
     """Stream spoken audio via bulbul:v4-flash `/text-to-speech/stream` (audio/mpeg)."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     # Chunk-weighted rate limit: each upstream TTS call costs one token so a 5000-char
     # request (3 chunks) cannot bypass the per-minute TTS budget.
     tts_chunk_count = len(_split_tts_chunks(request.text))
@@ -722,13 +884,28 @@ async def post_tts(http_request: Request, request: TtsRequest) -> Response:
         http_request,
         "tts",
         per_ip_limit=current.rate_limit_tts_per_ip,
-        global_limit=current.rate_limit_tts_global,
+        global_limit=None if is_byok else current.rate_limit_tts_global,
         cost=tts_chunk_count,
     )
-    api_key, _ = _require_api_key()
+    api_key, _, _ = _require_api_key(http_request)
     http_client = _get_http_client(http_request)
+    speaker = BULBUL_SPEAKERS_BY_LANGUAGE.get(
+        request.language_code, SARVAM_TTS_DEFAULT_SPEAKER
+    )
+    normalized_text = " ".join(request.text.strip().split())
+    is_static_phrase = normalized_text in STATIC_TTS_PHRASES
+
+    if is_static_phrase:
+        cached = get_cached_static_tts(request.text, request.language_code, speaker)
+        if cached is not None:
+            return Response(
+                content=cached,
+                media_type="audio/mpeg",
+                headers={"Cache-Control": "no-store", "X-Panna-TTS-Cache": "hit"},
+            )
 
     async def _audio_stream():
+        collected = bytearray()
         try:
             async for chunk in synthesize_speech_stream(
                 api_key=api_key,
@@ -738,10 +915,14 @@ async def post_tts(http_request: Request, request: TtsRequest) -> Response:
                 client=http_client,
                 pronunciation_hints=request.pronunciation_hints,
             ):
+                if is_static_phrase:
+                    collected.extend(chunk)
                 yield chunk
         except SarvamApiError:
             # Headers are already sent once streaming starts; end the stream cleanly.
             return
+        if is_static_phrase and collected:
+            put_cached_static_tts(request.text, request.language_code, speaker, bytes(collected))
 
     return StreamingResponse(
         _audio_stream(),
@@ -754,13 +935,14 @@ async def post_tts(http_request: Request, request: TtsRequest) -> Response:
 async def post_confirm_close(http_request: Request, request: ConfirmCloseRequest) -> ConfirmCloseResponse:
     """Classify yes/no confirmation when Panna asks before closing the book."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
     session = story_engine.peek_session(session_id)
     explanation_language = session.explanation_language if session is not None else "hi-IN"
@@ -784,17 +966,20 @@ async def post_confirm_close(http_request: Request, request: ConfirmCloseRequest
 async def post_recall_start(http_request: Request, request: RecallStartRequest) -> RecallStartResponse:
     """Generate 3 short spoiler-free recall questions strictly from read_paragraphs."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
     llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
-        return await story_engine.generate_recall_questions(session_id, llm_caller)
+        return await story_engine.generate_recall_questions(
+            session_id, llm_caller, companion_name=request.companion_name
+        )
     except SarvamApiError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -806,15 +991,16 @@ async def post_recall_start(http_request: Request, request: RecallStartRequest) 
 async def post_recall_feedback(http_request: Request, request: RecallFeedbackRequest) -> RecallFeedbackResponse:
     """Return concise, warm 1-sentence spoken feedback for one recall answer."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
+    llm_caller = _make_llm_caller(api_key, current.sarvam_fast_chat_model, _get_http_client(http_request))
     try:
         return await story_engine.evaluate_recall_answer(
             session_id,
@@ -822,6 +1008,7 @@ async def post_recall_feedback(http_request: Request, request: RecallFeedbackReq
             question=request.question,
             answer=request.answer,
             question_index=request.question_index,
+            companion_name=request.companion_name,
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -834,21 +1021,35 @@ async def post_recall_feedback(http_request: Request, request: RecallFeedbackReq
 async def post_define_word(http_request: Request, request: DefineWordRequest) -> DefineWordResponse:
     """Explain one word's meaning in context, grounded only in text read aloud."""
     current = load_settings()
+    is_byok = _has_byok_cookie(http_request, current)
     _enforce_rate_limit(
         http_request,
         "llm",
         per_ip_limit=current.rate_limit_llm_per_ip,
-        global_limit=current.rate_limit_llm_global,
+        global_limit=None if is_byok else current.rate_limit_llm_global,
     )
-    api_key, current = _require_api_key()
+    api_key, current, _ = _require_api_key(http_request)
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
+    http_client = _get_http_client(http_request)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_fast_chat_model, http_client)
+
+    async def _translate_fallback(word: str, target_language: str) -> str:
+        return await translate_text(
+            api_key=api_key,
+            text=word,
+            source_language_code="auto",
+            target_language_code=target_language,
+            client=http_client,
+        )
+
     try:
         return await story_engine.define_word(
             session_id,
             llm_caller,
             word=request.word,
             utterance=request.utterance,
+            translate_fn=_translate_fallback,
+            companion_name=request.companion_name,
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -893,6 +1094,7 @@ async def post_story_restore(http_request: Request, request: StoryRestoreRequest
             session_id,
             explanation_language=request.explanation_language,
             read_paragraphs=request.read_paragraphs,
+            sentence_ids=request.sentence_ids,
             story_graph=request.story_graph,
             locked_name_overrides=request.locked_name_overrides,
         )
@@ -943,12 +1145,13 @@ async def websocket_stt(websocket: WebSocket) -> None:
     try:
         await websocket.accept()
 
-        if not current.has_api_key or current.sarvam_api_key is None:
+        ws_api_key, _ws_key_source = _resolve_api_key(websocket, current)
+        if not ws_api_key:
             await _send_event(
                 websocket,
                 ErrorEvent(
                     code="missing_api_key",
-                    message="SARVAM_API_KEY is not configured in backend/.env.",
+                    message="SARVAM_API_KEY is not configured. Add your key on the flyleaf or in backend/.env.",
                 ),
             )
             await _send_event(
@@ -1034,7 +1237,7 @@ async def websocket_stt(websocket: WebSocket) -> None:
             await _send_event(websocket, event)
 
         proxy = SaarasRealtimeProxy(
-            api_key=current.sarvam_api_key,
+            api_key=ws_api_key,
             emit_event=emit_to_browser,
             model=SARVAM_STT_MODEL,
             keyterms=initial_keyterms,

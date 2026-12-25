@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
-import { computeStoryMapLayout } from '../lib/mapLayout';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { computeStoryMapLayout, collectNewElementKeys, type AnchorPoint } from '../lib/mapLayout';
 import type { DotState, ExplanationLanguage, StoryGraph } from '../types/panna';
 
 const LANGUAGE_TITLES: Record<ExplanationLanguage, string> = {
@@ -61,15 +61,38 @@ export function StoryMap({
   // Tap-to-fold while listening; tap-to-wake while sleeping; tap-to-interrupt while speaking.
   const isTappable = isSleeping || isSpeaking || isListening;
 
+  // Remember last computed anchors so returning characters keep their spatial positions.
+  const anchorsRef = useRef<Record<string, AnchorPoint>>({});
+  const seenElementsRef = useRef<Set<string>>(new Set());
+
   const layout = useMemo(
     () =>
       computeStoryMapLayout(
         storyGraph.characters,
         storyGraph.relationships,
-        isCompact ? { width: 440, height: 640 } : { width: 900, height: 560 }
+        {
+          ...(isCompact ? { width: 440, height: 640 } : { width: 900, height: 560 }),
+          previousAnchors: anchorsRef.current,
+        }
       ),
     [storyGraph.characters, storyGraph.relationships, isCompact]
   );
+
+  useEffect(() => {
+    const next: Record<string, AnchorPoint> = {};
+    for (const node of layout.nodes) {
+      next[node.id] = { cx: node.cx, cy: node.cy };
+    }
+    anchorsRef.current = next;
+  }, [layout.nodes]);
+
+  // Clear anchor memory when the chapter resets (no characters remain).
+  useEffect(() => {
+    if (storyGraph.characters.length === 0) {
+      anchorsRef.current = {};
+      seenElementsRef.current.clear();
+    }
+  }, [storyGraph.characters.length]);
 
   const activeFocusId = useMemo(() => {
     if (!focusedCharacterId) {
@@ -114,6 +137,28 @@ export function StoryMap({
   };
 
   const mapHeading = LANGUAGE_TITLES[explanationLanguage] ?? 'Story Map';
+
+  // Determine which nodes/edges are newly introduced this render (for ink draw-in).
+  const freshKeys = useMemo(
+    () =>
+      collectNewElementKeys(
+        seenElementsRef.current,
+        layout.nodes.map((n) => n.id),
+        layout.edges.map((e) => e.key)
+      ),
+    [layout.nodes, layout.edges]
+  );
+
+  useEffect(() => {
+    for (const node of layout.nodes) {
+      seenElementsRef.current.add(`node:${node.id}`);
+    }
+    for (const edge of layout.edges) {
+      seenElementsRef.current.add(`edge:${edge.key}`);
+    }
+  }, [layout.nodes, layout.edges]);
+
+  const archivedCount = storyGraph.archived_character_count ?? 0;
 
   return (
     <main
@@ -164,11 +209,38 @@ export function StoryMap({
                 role="img"
                 aria-label={`Story map with ${layout.nodes.length} characters`}
               >
+                <defs>
+                  <marker
+                    id="panna-ink-arrow"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="7"
+                    markerHeight="7"
+                    orient="auto-start-reverse"
+                    markerUnits="strokeWidth"
+                  >
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#1E1A16" strokeOpacity="0.55" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </marker>
+                  <marker
+                    id="panna-ink-arrow-focus"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="7"
+                    markerHeight="7"
+                    orient="auto-start-reverse"
+                    markerUnits="strokeWidth"
+                  >
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#B54230" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </marker>
+                </defs>
                 {/* Connecting ink lines */}
                 <g className="story-map__edges">
                   {layout.edges.map((edge) => {
                     const isConnected =
                       !activeFocusId || edge.from === activeFocusId || edge.to === activeFocusId;
+                    const isFresh = freshKeys.has(`edge:${edge.key}`);
                     return (
                       <g
                         key={edge.key}
@@ -191,6 +263,13 @@ export function StoryMap({
                           strokeWidth={activeFocusId && isConnected ? 1.85 : 1.35}
                           strokeLinecap="round"
                           strokeOpacity={activeFocusId && isConnected ? 0.85 : 0.62}
+                          markerEnd={
+                            activeFocusId && isConnected
+                              ? 'url(#panna-ink-arrow-focus)'
+                              : 'url(#panna-ink-arrow)'
+                          }
+                          pathLength={isFresh ? 1 : undefined}
+                          className={isFresh ? 'story-map__ink-draw' : undefined}
                         />
                         <rect
                           x={edge.labelBox.x}
@@ -226,6 +305,7 @@ export function StoryMap({
                   {layout.nodes.map((node) => {
                     const isFocused = node.id === activeFocusId;
                     const isDimmed = Boolean(activeFocusId) && !connectedToFocus.has(node.id);
+                    const isFresh = freshKeys.has(`node:${node.id}`);
                     const strokeColor = isFocused
                       ? 'var(--panna-vermilion)'
                       : node.uncertain
@@ -262,7 +342,21 @@ export function StoryMap({
                           strokeWidth={isFocused ? 2.2 : 1.55}
                           strokeDasharray={node.uncertain ? '4 4' : undefined}
                           strokeLinejoin="round"
+                          pathLength={isFresh ? 1 : undefined}
+                          className={isFresh ? 'story-map__ink-draw' : undefined}
                         />
+
+                        {isFocused ? (
+                          <path
+                            d={node.circlePath}
+                            fill="none"
+                            stroke="var(--panna-vermilion)"
+                            strokeOpacity={0.35}
+                            strokeWidth={1}
+                            strokeLinejoin="round"
+                            transform={`translate(1.6 1.4)`}
+                          />
+                        ) : null}
 
                         {node.uncertain ? (
                           <text
@@ -303,6 +397,13 @@ export function StoryMap({
                 </g>
               </svg>
             )}
+            {archivedCount > 0 ? (
+              <p className="story-map__archived" aria-label="Earlier characters not shown">
+                {archivedCount === 1
+                  ? 'and 1 earlier figure'
+                  : `and ${archivedCount} earlier figures`}
+              </p>
+            ) : null}
           </section>
 
           {storyGraph.events.length > 0 ? (

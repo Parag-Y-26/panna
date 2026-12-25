@@ -56,10 +56,7 @@ MAX_ALL_CHARACTERS = 64
 class SessionLimitExceededError(ValueError):
     """Raised when appending text would exceed per-session transcript caps."""
 
-LlmJsonCallable = Callable[
-    [str, str, str, dict[str, Any], type[TModel]],
-    Awaitable[TModel],
-]
+LlmJsonCallable = Callable[..., Awaitable[TModel]]
 
 SUPPORTED_LANGUAGE_LABELS: dict[ExplanationLanguage, tuple[str, str]] = {
     "hi-IN": ("Hindi", "हिन्दी"),
@@ -104,14 +101,11 @@ RECALL_QUESTIONS_JSON_SCHEMA: dict[str, Any] = {
 RECALL_FEEDBACK_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["feedback", "correct", "evidence_sentence_index"],
+    "required": ["feedback", "correct", "evidence_sentence_id"],
     "properties": {
         "feedback": {"type": "string"},
         "correct": {"type": "boolean"},
-        "evidence_sentence_index": {
-            "type": ["integer", "null"],
-            "minimum": 0,
-        },
+        "evidence_sentence_id": {"type": ["string", "null"]},
     },
 }
 
@@ -254,9 +248,9 @@ NO_SPOILER_RULES = (
 STORY_EXPLAIN_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["characters", "relationships", "events", "summary_lines"],
+    "required": ["upsert_characters", "add_relationships", "add_events", "summary_lines"],
     "properties": {
-        "characters": {
+        "upsert_characters": {
             "type": "array",
             "items": {
                 "type": "object",
@@ -271,7 +265,7 @@ STORY_EXPLAIN_JSON_SCHEMA: dict[str, Any] = {
                 },
             },
         },
-        "relationships": {
+        "add_relationships": {
             "type": "array",
             "items": {
                 "type": "object",
@@ -284,7 +278,7 @@ STORY_EXPLAIN_JSON_SCHEMA: dict[str, Any] = {
                 },
             },
         },
-        "events": {"type": "array", "items": {"type": "string"}},
+        "add_events": {"type": "array", "items": {"type": "string"}},
         "summary_lines": {"type": "array", "items": {"type": "string"}},
     },
 }
@@ -313,8 +307,68 @@ FIX_NAME_JSON_SCHEMA: dict[str, Any] = {
 }
 
 
+def _companion_label(companion_name: str | None) -> str:
+    """Sanitize the companion name for prompts; never allow it to override NO_SPOILER_RULES."""
+    cleaned = "".join(
+        ch for ch in (companion_name or "") if ch.isprintable() and ch not in "\r\n\t"
+    ).strip()
+    cleaned = " ".join(cleaned.split())[:32].strip()
+    return cleaned or "Panna"
+
+
 def _norm(value: str) -> str:
     return " ".join(value.strip().split()).casefold()
+
+
+def _word_in_text(word: str, text: str) -> bool:
+    """Unicode-safe case-insensitive whole-word containment check."""
+    needle = word.strip()
+    if not needle:
+        return False
+    pattern = re.compile(rf"(?<!\w){re.escape(needle)}(?!\w)", re.IGNORECASE)
+    return bool(pattern.search(text))
+
+
+def _slice_context_for_word(sentences: list[ReadSentence], word: str) -> list[ReadSentence]:
+    """Return the latest sentence containing `word` plus 1 before and 1 after.
+
+    Falls back to the last 3 sentences if the word is not found verbatim.
+    """
+    if not sentences:
+        return []
+    for idx in range(len(sentences) - 1, -1, -1):
+        if _word_in_text(word, sentences[idx].text):
+            start = max(0, idx - 1)
+            end = min(len(sentences), idx + 2)
+            return sentences[start:end]
+    return sentences[-3:]
+
+
+def _slice_context_for_character(
+    sentences: list[ReadSentence],
+    character: StoryCharacter | None,
+    *,
+    max_matches: int = 8,
+    fallback_count: int = 6,
+) -> list[ReadSentence]:
+    """Return up to `max_matches` most recent sentences mentioning the character.
+
+    Matches canonical name or aliases; falls back to the last `fallback_count` sentences.
+    """
+    if not sentences:
+        return []
+    if character is None:
+        return sentences[-fallback_count:]
+    names = [character.canonical_name, *character.aliases]
+    names = [name for name in names if name and name.strip()]
+    matches = [
+        sentence
+        for sentence in sentences
+        if any(_word_in_text(name, sentence.text) for name in names)
+    ]
+    if matches:
+        return matches[-max_matches:]
+    return sentences[-fallback_count:]
 
 
 def _trim_relationship_label(label: str) -> str:
@@ -370,11 +424,19 @@ def _resolve_override(name: str, overrides: dict[str, str]) -> str:
 
 
 @dataclass
+class ReadSentence:
+    """One confirmed read-aloud sentence with a stable id for evidence matching."""
+
+    id: str
+    text: str
+
+
+@dataclass
 class StorySession:
     """In-memory state for one active reading session."""
 
     session_id: str
-    read_paragraphs: list[str] = field(default_factory=list)
+    read_sentences: list[ReadSentence] = field(default_factory=list)
     last_explained_index: int = 0
     story_graph: StoryGraph = field(default_factory=StoryGraph)
     # Full archive keeps original IDs even if >8 characters appear across a long session.
@@ -386,15 +448,39 @@ class StorySession:
     locked_name_overrides: dict[str, str] = field(default_factory=dict)  # norm(wrong) -> right
     locked_character_ids: set[str] = field(default_factory=set)
     next_char_seq: int = 1
+    next_sentence_seq: int = 1
     update_tick: int = 0
     last_accessed: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
+    @property
+    def read_paragraphs(self) -> list[str]:
+        """Read-only view of sentence texts (kept for existing callers/tests)."""
+        return [sentence.text for sentence in self.read_sentences]
+
+    def sentence_ids(self) -> set[str]:
+        return {sentence.id for sentence in self.read_sentences}
+
+    def resolve_sentence_id(self, sentence_id: str | None) -> str:
+        """Use the client-provided sentence id when unique, else fall back to `s{n}`."""
+        existing = self.sentence_ids()
+        candidate = (sentence_id or "").strip()
+        if candidate and candidate not in existing:
+            match = re.fullmatch(r"s(\d+)", candidate)
+            if match:
+                self.next_sentence_seq = max(self.next_sentence_seq, int(match.group(1)) + 1)
+            return candidate
+        while True:
+            fallback = f"s{self.next_sentence_seq}"
+            self.next_sentence_seq += 1
+            if fallback not in existing:
+                return fallback
+
     def total_text_chars(self) -> int:
-        return sum(len(paragraph) for paragraph in self.read_paragraphs)
+        return sum(len(sentence.text) for sentence in self.read_sentences)
 
     def ensure_can_append_paragraph(self, text: str) -> None:
-        if len(self.read_paragraphs) >= MAX_READ_PARAGRAPHS:
+        if len(self.read_sentences) >= MAX_READ_PARAGRAPHS:
             raise SessionLimitExceededError(
                 f"Session reached maximum of {MAX_READ_PARAGRAPHS} read paragraphs. "
                 "Close or reset the chapter to continue."
@@ -510,6 +596,7 @@ class StorySession:
             relationships=cleaned_rels,
             events=cleaned_events,
             summary_lines=cleaned_summary,
+            archived_character_count=max(0, len(self.all_characters) - len(cleaned_chars)),
         )
         return self.story_graph
 
@@ -571,18 +658,25 @@ class StoryEngine:
     def reset_session(self, session_id: str) -> None:
         self._sessions.pop(session_id.strip() or "default", None)
 
-    async def append_paragraph(self, session_id: str, text: str) -> StoryStateResponse:
+    async def append_paragraph(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        sentence_id: str | None = None,
+    ) -> StoryStateResponse:
         cleaned = text.strip()
         if not cleaned:
             return self.get_state(session_id)
         session = self.get_session(session_id)
         async with session.lock:
             session.ensure_can_append_paragraph(cleaned)
-            session.read_paragraphs.append(cleaned)
+            resolved_id = session.resolve_sentence_id(sentence_id)
+            session.read_sentences.append(ReadSentence(id=resolved_id, text=cleaned))
             return StoryStateResponse(
                 session_id=session.session_id,
                 explanation_language=session.explanation_language,
-                paragraph_count=len(session.read_paragraphs),
+                paragraph_count=len(session.read_sentences),
                 story_graph=session.story_graph,
                 locked_name_overrides=session.display_overrides(),
                 keyterms=session.get_keyterms(),
@@ -634,6 +728,7 @@ class StoryEngine:
         read_paragraphs: list[str],
         story_graph: StoryGraph,
         locked_name_overrides: dict[str, str],
+        sentence_ids: list[str] | None = None,
     ) -> StoryStateResponse:
         """Rehydrate a session from saved text-only state, honoring paragraph/char caps."""
         cleaned_paragraphs = [p.strip() for p in read_paragraphs if isinstance(p, str) and p.strip()]
@@ -649,8 +744,13 @@ class StoryEngine:
         session = self.get_session(session_id)
         async with session.lock:
             session.explanation_language = explanation_language
-            session.read_paragraphs = cleaned_paragraphs
-            session.last_explained_index = len(cleaned_paragraphs)
+            session.read_sentences = []
+            session.next_sentence_seq = 1
+            for idx, paragraph in enumerate(cleaned_paragraphs):
+                requested_id = sentence_ids[idx] if sentence_ids and idx < len(sentence_ids) else None
+                resolved_id = session.resolve_sentence_id(requested_id)
+                session.read_sentences.append(ReadSentence(id=resolved_id, text=paragraph))
+            session.last_explained_index = len(session.read_sentences)
             session.locked_name_overrides = {
                 _norm(k): v for k, v in locked_name_overrides.items() if k and v
             }
@@ -673,7 +773,7 @@ class StoryEngine:
             return StoryStateResponse(
                 session_id=session.session_id,
                 explanation_language=session.explanation_language,
-                paragraph_count=len(session.read_paragraphs),
+                paragraph_count=len(session.read_sentences),
                 story_graph=session.story_graph,
                 locked_name_overrides=session.display_overrides(),
                 keyterms=session.get_keyterms(),
@@ -714,7 +814,7 @@ class StoryEngine:
                     return existing
             return None
 
-        for candidate in patch.characters:
+        for candidate in patch.upsert_characters:
             resolved_canonical = _resolve_override(
                 candidate.canonical_name,
                 session.locked_name_overrides,
@@ -785,7 +885,7 @@ class StoryEngine:
             resolved = session.resolve_character(raw_id)
             return resolved.id if resolved is not None else None
 
-        for rel in patch.relationships:
+        for rel in patch.add_relationships:
             src_id = map_endpoint(rel.source)
             dst_id = map_endpoint(rel.target)
             if not src_id or not dst_id or src_id == dst_id:
@@ -801,7 +901,7 @@ class StoryEngine:
                 label=label,
             )
 
-        for raw_event in patch.events:
+        for raw_event in patch.add_events:
             cleaned = raw_event.strip()
             if not cleaned:
                 continue
@@ -892,6 +992,7 @@ class StoryEngine:
         *,
         new_text: str | None = None,
         explanation_language: ExplanationLanguage | None = None,
+        companion_name: str = "Panna",
     ) -> StoryExplainResponse:
         """Incrementally update the session's story graph from newly read text only."""
         session = self.get_session(session_id)
@@ -902,11 +1003,11 @@ class StoryEngine:
             if cleaned_new:
                 session.ensure_can_append_paragraph(cleaned_new)
                 newly_processed = cleaned_new
-                target_index = len(session.read_paragraphs)
+                target_index = len(session.read_sentences)
             else:
-                target_index = len(session.read_paragraphs)
-                unread = session.read_paragraphs[session.last_explained_index : target_index]
-                newly_processed = "\n\n".join(unread).strip()
+                target_index = len(session.read_sentences)
+                unread = session.read_sentences[session.last_explained_index : target_index]
+                newly_processed = "\n\n".join(sentence.text for sentence in unread).strip()
 
             effective_lang: ExplanationLanguage = (
                 explanation_language
@@ -937,9 +1038,12 @@ class StoryEngine:
 
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[effective_lang]
         system_prompt = (
-            f"You are Panna's incremental story-graph builder. {NO_SPOILER_RULES}\n"
+            f"You are {_companion_label(companion_name)}'s incremental story-graph builder. {NO_SPOILER_RULES}\n"
             f"Write short_bio, relationship labels, events, and summary_lines in everyday spoken "
             f"{lang_en} ({lang_native}, BCP-47 {effective_lang}) using its native script.\n"
+            "Return ONLY a DELTA of changes from newly_read_text: upsert_characters (new or changed "
+            "characters only), add_relationships (new edges only), add_events (new events only), and "
+            "summary_lines (at most 3). Do NOT repeat unchanged characters, edges, or prior events. "
             "Merge pronouns and descriptors (e.g. 'he', 'she', 'the boy', 'वह') into the matching existing "
             "character ID instead of creating duplicate characters. Preserve existing character IDs unchanged. "
             "Return ONLY valid JSON matching the schema."
@@ -951,18 +1055,20 @@ class StoryEngine:
             "locked_name_overrides": overrides_snapshot,
             "newly_read_text": newly_processed,
             "task": (
-                "Update the existing story graph incrementally using ONLY newly_read_text plus "
-                "existing_story_graph. Never rebuild from scratch or drop existing characters. "
-                "Keep active characters at most 8, relationship labels 1-3 words, and summary_lines at most 3."
+                "Return ONLY incremental changes from newly_read_text as upsert_characters, "
+                "add_relationships, add_events, and summary_lines. Never rebuild from scratch or drop "
+                "existing characters. Keep active characters at most 8, relationship labels 1-3 words, "
+                "and summary_lines at most 3."
             ),
         }
         try:
             patch = await llm_json_fn(
                 system_prompt,
-                json.dumps(user_payload, ensure_ascii=False),
+                json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
                 "panna_story_graph_patch",
                 STORY_EXPLAIN_JSON_SCHEMA,
                 LlmStoryPatch,
+                max_tokens=900,
             )
         except Exception as exc:
             # Never mutate language, index, paragraphs, or existing story map on LLM failure.
@@ -984,10 +1090,11 @@ class StoryEngine:
         async with session.lock:
             if cleaned_new:
                 session.ensure_can_append_paragraph(cleaned_new)
-                appended_at_target = len(session.read_paragraphs) == target_index
-                session.read_paragraphs.append(cleaned_new)
+                appended_at_target = len(session.read_sentences) == target_index
+                resolved_id = session.resolve_sentence_id(None)
+                session.read_sentences.append(ReadSentence(id=resolved_id, text=cleaned_new))
                 if appended_at_target:
-                    session.last_explained_index = len(session.read_paragraphs)
+                    session.last_explained_index = len(session.read_sentences)
             else:
                 session.last_explained_index = max(session.last_explained_index, target_index)
             if explanation_language is not None:
@@ -1011,6 +1118,7 @@ class StoryEngine:
         *,
         character_ref: str,
         utterance: str | None = None,
+        companion_name: str = "Panna",
     ) -> StoryWhoIsResponse:
         """Explain one character strictly from text read aloud so far."""
         key = session_id.strip() or "default"
@@ -1019,17 +1127,27 @@ class StoryEngine:
             async with existing.lock:
                 lang = existing.explanation_language
                 matched = existing.resolve_character(character_ref)
-                read_so_far = "\n\n".join(existing.read_paragraphs).strip()
+                sentences_snapshot = list(existing.read_sentences)
                 has_chars = bool(existing.all_characters)
                 graph_snapshot = existing.story_graph.model_copy(deep=True)
                 overrides_snapshot = existing.display_overrides()
         else:
             lang = "hi-IN"
             matched = None
-            read_so_far = ""
+            sentences_snapshot = []
             has_chars = False
             graph_snapshot = StoryGraph()
             overrides_snapshot = {}
+
+        context_sentences = _slice_context_for_character(sentences_snapshot, matched)
+        read_so_far = "\n\n".join(sentence.text for sentence in context_sentences).strip()
+        connected_relationships = []
+        if matched is not None:
+            connected_relationships = [
+                rel.model_dump(by_alias=True)
+                for rel in graph_snapshot.relationships
+                if rel.source == matched.id or rel.target == matched.id
+            ]
 
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
         if not read_so_far and not has_chars:
@@ -1048,7 +1166,7 @@ class StoryEngine:
             )
 
         system_prompt = (
-            f"You are Panna's character guide. {NO_SPOILER_RULES}\n"
+            f"You are {_companion_label(companion_name)}'s character guide. {NO_SPOILER_RULES}\n"
             f"Answer in everyday spoken {lang_en} ({lang_native}, {lang}) "
             "using its native script in 1 to 2 short sentences. "
             "If the character has NOT appeared in read_text, set found=false and say so plainly. "
@@ -1059,16 +1177,17 @@ class StoryEngine:
             "requested_character": character_ref,
             "reader_utterance": utterance or "",
             "matched_character": matched.model_dump() if matched else None,
-            "story_graph": graph_snapshot.model_dump(by_alias=True),
+            "connected_relationships": connected_relationships,
             "locked_name_overrides": overrides_snapshot,
             "read_text_so_far": read_so_far,
         }
         result = await llm_json_fn(
             system_prompt,
-            json.dumps(user_payload, ensure_ascii=False),
+            json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
             "panna_who_is",
             WHO_IS_JSON_SCHEMA,
             LlmWhoIsResult,
+            max_tokens=280,
         )
         char_id = matched.id if matched is not None else result.character_id
         canonical = matched.canonical_name if matched is not None else result.canonical_name
@@ -1127,10 +1246,11 @@ class StoryEngine:
         }
         result = await llm_json_fn(
             system_prompt,
-            json.dumps(user_payload, ensure_ascii=False),
+            json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
             "panna_fix_name",
             FIX_NAME_JSON_SCHEMA,
             LlmFixNameResult,
+            max_tokens=180,
         )
         async with session.lock:
             graph = self.apply_name_override(session, result.old_name, result.corrected_name)
@@ -1153,24 +1273,32 @@ class StoryEngine:
         *,
         word: str,
         utterance: str | None = None,
+        translate_fn: Callable[[str, str], Awaitable[str]] | None = None,
+        companion_name: str = "Panna",
     ) -> DefineWordResponse:
-        """Explain one word's meaning in context, grounded only in the sentence just read."""
+        """Explain one word's meaning in context, grounded only in the sentence just read.
+
+        If the LLM fails and `translate_fn` is provided, falls back to translating the
+        word into the explanation language via Sarvam Translate (Mayura).
+        """
         key = session_id.strip() or "default"
         existing = self.peek_session(key)
         if existing is not None:
             async with existing.lock:
                 lang = existing.explanation_language
-                read_so_far = "\n\n".join(existing.read_paragraphs).strip()
+                sentences_snapshot = list(existing.read_sentences)
                 overrides_snapshot = existing.display_overrides()
         else:
             lang = "hi-IN"
-            read_so_far = ""
+            sentences_snapshot = []
             overrides_snapshot = {}
 
         cleaned_word = word.strip()
+        context_sentences = _slice_context_for_word(sentences_snapshot, cleaned_word)
+        read_so_far = "\n\n".join(sentence.text for sentence in context_sentences).strip()
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
         system_prompt = (
-            f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
+            f"You are {_companion_label(companion_name)}'s gentle reading companion. {NO_SPOILER_RULES}\n"
             f"Explain the meaning of the single word '{cleaned_word}' as used in the sentence just read aloud, "
             f"in EXACTLY 1 short, warm spoken sentence in everyday {lang_en} ({lang_native}, {lang}) "
             "using its native script. Use ONLY the read text for context; never add outside plot spoilers. "
@@ -1186,10 +1314,11 @@ class StoryEngine:
         try:
             result = await llm_json_fn(
                 system_prompt,
-                json.dumps(user_payload, ensure_ascii=False),
+                json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
                 "panna_word_meaning",
                 WORD_MEANING_JSON_SCHEMA,
                 LlmWordMeaning,
+                max_tokens=180,
             )
             meaning = _apply_text_overrides(result.meaning.strip(), overrides_snapshot)
             return DefineWordResponse(
@@ -1202,6 +1331,19 @@ class StoryEngine:
         except Exception as exc:
             if getattr(exc, "code", None) == "invalid_api_key":
                 raise
+            if translate_fn is not None:
+                try:
+                    translated = await translate_fn(cleaned_word, lang)
+                    if translated:
+                        return DefineWordResponse(
+                            session_id=key,
+                            word=cleaned_word,
+                            meaning=translated,
+                            explanation_language=lang,
+                            recovered_from_error=True,
+                        )
+                except Exception:  # noqa: BLE001, S110 - fallback translation is best-effort
+                    pass
             return DefineWordResponse(
                 session_id=key,
                 word=cleaned_word,
@@ -1397,10 +1539,11 @@ class StoryEngine:
         try:
             translated = await llm_json_fn(
                 system_prompt,
-                json.dumps(user_payload, ensure_ascii=False),
+                json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
                 "panna_translate_story_graph",
                 TRANSLATE_GRAPH_JSON_SCHEMA,
                 LlmTranslatedGraph,
+                max_tokens=900,
             )
         except Exception as exc:
             if getattr(exc, "code", None) == "invalid_api_key":
@@ -1468,7 +1611,8 @@ class StoryEngine:
             return
         async with existing.lock:
             # Reset fields in place so other coroutines share the same asyncio.Lock instance.
-            existing.read_paragraphs.clear()
+            existing.read_sentences.clear()
+            existing.next_sentence_seq = 1
             existing.last_explained_index = 0
             existing.story_graph = StoryGraph()
             existing.all_characters.clear()
@@ -1481,10 +1625,34 @@ class StoryEngine:
             existing.update_tick = 0
             existing.last_accessed = time.monotonic()
 
+    def _build_recall_static_prefix(
+        self,
+        lang: ExplanationLanguage,
+        overrides: dict[str, str],
+        sentences: list[ReadSentence],
+        companion_name: str = "Panna",
+    ) -> str:
+        """Byte-identical static prefix shared across recall turns 1–4 for prefix caching.
+
+        Contains NO_SPOILER_RULES, explanation_language, locked_name_overrides, and the
+        compact numbered [sN] transcript. Never interpolates per-turn changing fields.
+        """
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
+        transcript = "\n".join(f"[{s.id}] {s.text}" for s in sentences)
+        return (
+            f"You are {_companion_label(companion_name)}'s gentle reading companion. {NO_SPOILER_RULES}\n"
+            f"explanation_language: {lang} ({lang_en} / {lang_native}). "
+            f"Write all output in everyday spoken {lang_en} ({lang_native}) using its native script.\n"
+            f"locked_name_overrides: {json.dumps(overrides, ensure_ascii=False, separators=(',', ':'))}\n"
+            f"chapter_transcript:\n{transcript}"
+        )
+
     async def generate_recall_questions(
         self,
         session_id: str,
         llm_json_fn: LlmJsonCallable[LlmRecallQuestions],
+        *,
+        companion_name: str = "Panna",
     ) -> RecallStartResponse:
         """Generate 3 short spoiler-free recall questions strictly from read_paragraphs."""
         key = session_id.strip() or "default"
@@ -1492,14 +1660,14 @@ class StoryEngine:
         if existing is not None:
             async with existing.lock:
                 lang = existing.explanation_language
-                paragraphs_snapshot = list(existing.read_paragraphs)
+                sentences_snapshot = list(existing.read_sentences)
                 overrides_snapshot = existing.display_overrides()
         else:
             lang = "hi-IN"
-            paragraphs_snapshot = []
+            sentences_snapshot = []
             overrides_snapshot = {}
 
-        read_so_far = "\n\n".join(paragraphs_snapshot).strip()
+        read_so_far = "\n\n".join(sentence.text for sentence in sentences_snapshot).strip()
         if not read_so_far:
             return RecallStartResponse(
                 session_id=key,
@@ -1510,26 +1678,22 @@ class StoryEngine:
                 recovered_from_error=False,
             )
 
-        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
-        system_prompt = (
-            f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
-            f"Create EXACTLY 3 short, warm recall/comprehension questions based strictly on read_paragraphs, "
-            f"written in everyday spoken {lang_en} ({lang_native}, {lang}) using its native script. "
-            "Each question must be 1 short sentence suitable to read aloud. "
-            "Return ONLY valid JSON matching the schema."
+        static_prefix = self._build_recall_static_prefix(
+            lang, overrides_snapshot, sentences_snapshot, companion_name
         )
-        user_payload = {
-            "explanation_language": lang,
-            "locked_name_overrides": overrides_snapshot,
-            "read_paragraphs": paragraphs_snapshot,
-        }
+        dynamic_task = json.dumps(
+            {"task": "generate_3_recall_questions"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         try:
             result = await llm_json_fn(
-                system_prompt,
-                json.dumps(user_payload, ensure_ascii=False),
+                static_prefix,
+                dynamic_task,
                 "panna_recall_questions",
                 RECALL_QUESTIONS_JSON_SCHEMA,
                 LlmRecallQuestions,
+                max_tokens=400,
             )
             cleaned = [
                 _apply_text_overrides(q.strip(), overrides_snapshot)
@@ -1566,6 +1730,7 @@ class StoryEngine:
         question: str,
         answer: str,
         question_index: int,
+        companion_name: str = "Panna",
     ) -> RecallFeedbackResponse:
         """Give a concise, warm 1-sentence spoken response strictly grounded in read_paragraphs."""
         key = session_id.strip() or "default"
@@ -1573,45 +1738,43 @@ class StoryEngine:
         if existing is not None:
             async with existing.lock:
                 lang = existing.explanation_language
-                paragraphs_snapshot = list(existing.read_paragraphs)
+                sentences_snapshot = list(existing.read_sentences)
                 overrides_snapshot = existing.display_overrides()
         else:
             lang = "hi-IN"
-            paragraphs_snapshot = []
+            sentences_snapshot = []
             overrides_snapshot = {}
 
-        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
-        system_prompt = (
-            f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
-            f"Respond to the reader's spoken recall answer in EXACTLY 1 concise, warm spoken sentence "
-            f"in everyday {lang_en} ({lang_native}, {lang}) using its native script. "
-            "If they missed a detail, gently share what the read text actually said. "
-            "Also return `correct` (true if the reader's answer is right or close enough) and "
-            "`evidence_sentence_index`: the 0-based index into read_paragraphs of the single sentence "
-            "that proves the correct answer (use null if none applies). Ground both strictly in read_paragraphs. "
-            "Return ONLY valid JSON matching the schema."
+        valid_ids = {sentence.id for sentence in sentences_snapshot}
+        static_prefix = self._build_recall_static_prefix(
+            lang, overrides_snapshot, sentences_snapshot, companion_name
         )
-        user_payload = {
-            "explanation_language": lang,
-            "locked_name_overrides": overrides_snapshot,
-            "read_paragraphs": paragraphs_snapshot,
-            "question": question,
-            "reader_answer": answer,
-        }
+        dynamic_task = json.dumps(
+            {
+                "task": "evaluate_recall_answer",
+                "question": question,
+                "reader_answer": answer,
+                "instructions": (
+                    "Reply with 1 warm spoken sentence, correct (bool), and evidence_sentence_id "
+                    "(the [sN] id proving the answer, or null)."
+                ),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         try:
             result = await llm_json_fn(
-                system_prompt,
-                json.dumps(user_payload, ensure_ascii=False),
+                static_prefix,
+                dynamic_task,
                 "panna_recall_feedback",
                 RECALL_FEEDBACK_JSON_SCHEMA,
                 LlmRecallFeedback,
+                max_tokens=280,
             )
             feedback = _apply_text_overrides(result.feedback.strip(), overrides_snapshot)
-            evidence_index = result.evidence_sentence_index
-            if evidence_index is not None and not (
-                0 <= evidence_index < len(paragraphs_snapshot)
-            ):
-                evidence_index = None
+            evidence_id = result.evidence_sentence_id
+            if evidence_id is not None and evidence_id not in valid_ids:
+                evidence_id = None
             return RecallFeedbackResponse(
                 session_id=key,
                 explanation_language=lang,
@@ -1619,7 +1782,7 @@ class StoryEngine:
                 feedback=feedback,
                 is_last=(question_index >= 2),
                 correct=result.correct,
-                evidence_sentence_index=evidence_index,
+                evidence_sentence_id=evidence_id,
                 recovered_from_error=False,
             )
         except Exception as exc:

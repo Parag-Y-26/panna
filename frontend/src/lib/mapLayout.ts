@@ -1,4 +1,8 @@
 import type { StoryCharacter, StoryRelationship } from '../types/panna';
+import { measureTextWidth } from './textWidth';
+import { measurePretextWidth } from './pretextLayout';
+
+export { measureTextWidth };
 
 export interface RectBox {
   x: number;
@@ -45,9 +49,15 @@ export interface StoryMapLayout {
   edges: PositionedEdge[];
 }
 
+export interface AnchorPoint {
+  cx: number;
+  cy: number;
+}
+
 export interface LayoutOptions {
   width?: number;
   height?: number;
+  previousAnchors?: Record<string, AnchorPoint>;
 }
 
 const MAX_DISPLAY_CHARACTERS = 8;
@@ -69,27 +79,6 @@ function makeRng(seed: string): () => number {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state / 0xffffffff;
   };
-}
-
-function estimateTextWidth(text: string, fontSize: number): number {
-  let units = 0;
-  for (const ch of text) {
-    if (/\p{Mn}/u.test(ch)) {
-      // Non-spacing combining marks (Indic matras, nukta, virama/halant) add no advance width.
-      continue;
-    }
-    if (ch === ' ') {
-      units += 0.3;
-    } else if (/[\u0900-\u0D7F]/.test(ch)) {
-      // Indic script glyphs are slightly wider on average than narrow Latin letters.
-      units += 0.68;
-    } else if (/[A-ZMW]/.test(ch)) {
-      units += 0.66;
-    } else {
-      units += 0.56;
-    }
-  }
-  return units * fontSize;
 }
 
 function trimEdgeLabel(raw: string): string {
@@ -249,6 +238,46 @@ function optimizeRingOrder(
   return order;
 }
 
+function ellipseGeometry(
+  width: number,
+  height: number,
+  radius: number,
+  labelAllowanceBottom: number
+): { cx: number; cy: number; availRx: number; availRy: number } {
+  const isCompact = width < height;
+  const cx = width / 2;
+  const topPad = VIEW_MARGIN + radius + 18;
+  const bottomPad = VIEW_MARGIN + radius + labelAllowanceBottom;
+  const sidePad = VIEW_MARGIN + radius + (isCompact ? 26 : 52);
+  const availRx = Math.max(0, (width - sidePad * 2) / 2);
+  const availRy = Math.max(0, (height - topPad - bottomPad) / 2);
+  const cy = topPad + availRy;
+  return { cx, cy, availRx, availRy };
+}
+
+/** Return `count` angles at the centers of the largest open gaps between existing angles. */
+function largestGapAngles(existingAngles: number[], count: number): number[] {
+  if (existingAngles.length === 0) {
+    const start = -Math.PI / 2;
+    return Array.from({ length: count }, (_, i) => start + (i / count) * Math.PI * 2);
+  }
+  const sorted = [...existingAngles].sort((a, b) => a - b);
+  const gaps: Array<{ start: number; size: number }> = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const a = sorted[i];
+    const b = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + Math.PI * 2;
+    gaps.push({ start: a, size: b - a });
+  }
+  gaps.sort((a, b) => b.size - a.size);
+  const result: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const gap = gaps[i % gaps.length];
+    const fraction = (Math.floor(i / gaps.length) + 1) / (Math.floor(i / gaps.length) + 2);
+    result.push(gap.start + gap.size * fraction);
+  }
+  return result;
+}
+
 function initialRingSlots(
   count: number,
   width: number,
@@ -316,7 +345,7 @@ function buildNodeBounds(
 ): RectBox {
   const maxLineWidth = Math.max(
     radius * 2 + (uncertain ? 14 : 0),
-    ...labelLines.map((line) => estimateTextWidth(line, labelFontSize) + 12)
+    ...labelLines.map((line) => measurePretextWidth(line, `${labelFontSize}px serif`, labelFontSize) + 12)
   );
   const labelGap = 9;
   const labelHeight = labelLines.length * labelLineHeight;
@@ -419,12 +448,49 @@ export function computeStoryMapLayout(
     radius: number;
     labelLines: string[];
     bounds: RectBox;
+    anchor: AnchorPoint | null;
+  }
+
+  const previousAnchors = options.previousAnchors;
+  const hasPreviousAnchors =
+    previousAnchors !== undefined &&
+    orderedIds.some((id) => previousAnchors[id] !== undefined);
+
+  // Warm-start: keep returning characters near their prior (cx, cy) and place only
+  // newly introduced characters into the largest open angular gaps around the ellipse.
+  const warmSlots = new Map<string, { x: number; y: number }>();
+  if (hasPreviousAnchors && previousAnchors) {
+    const ellipse = ellipseGeometry(width, height, baseRadius, labelAllowanceBottom);
+    const returningAngles: number[] = [];
+    for (const id of orderedIds) {
+      const prev = previousAnchors[id];
+      if (prev) {
+        warmSlots.set(id, { x: prev.cx, y: prev.cy });
+        const angle = Math.atan2(
+          (prev.cy - ellipse.cy) / Math.max(1, ellipse.availRy),
+          (prev.cx - ellipse.cx) / Math.max(1, ellipse.availRx)
+        );
+        returningAngles.push(angle);
+      }
+    }
+    const newIds = orderedIds.filter((id) => !previousAnchors[id]);
+    if (newIds.length > 0) {
+      const gapAngles = largestGapAngles(returningAngles, newIds.length);
+      newIds.forEach((id, idx) => {
+        const angle = gapAngles[idx];
+        warmSlots.set(id, {
+          x: ellipse.cx + Math.cos(angle) * ellipse.availRx,
+          y: ellipse.cy + Math.sin(angle) * ellipse.availRy,
+        });
+      });
+    }
   }
 
   const working: WorkingNode[] = orderedIds.map((id, idx) => {
     const char = charById.get(id)!;
     const labelLines = wrapCharacterName(char.canonical_name, maxCharsPerLine);
-    const slot = slots[idx];
+    const slot = warmSlots.get(id) ?? slots[idx];
+    const anchor = hasPreviousAnchors && previousAnchors?.[id] ? previousAnchors[id] : null;
     const bounds = buildNodeBounds(
       slot.x,
       slot.y,
@@ -434,7 +500,7 @@ export function computeStoryMapLayout(
       labelLineHeight,
       char.uncertain
     );
-    return { char, cx: slot.x, cy: slot.y, radius: baseRadius, labelLines, bounds };
+    return { char, cx: slot.x, cy: slot.y, radius: baseRadius, labelLines, bounds, anchor };
   });
 
   const refreshBounds = (node: WorkingNode) => {
@@ -468,7 +534,8 @@ export function computeStoryMapLayout(
 
   // Iterative collision resolution between full node+name bounding boxes.
   const nodePadding = isCompact ? 12 : 18;
-  for (let iter = 0; iter < 60; iter += 1) {
+  const maxIterations = hasPreviousAnchors ? 32 : 60;
+  for (let iter = 0; iter < maxIterations; iter += 1) {
     let moved = false;
     for (let i = 0; i < working.length; i += 1) {
       for (let j = i + 1; j < working.length; j += 1) {
@@ -495,6 +562,16 @@ export function computeStoryMapLayout(
         clampNode(a);
         clampNode(b);
         moved = true;
+      }
+    }
+    // Gentle anchor-restoring pull on returning nodes so readers retain spatial memory.
+    if (hasPreviousAnchors) {
+      for (const node of working) {
+        if (node.anchor) {
+          node.cx += (node.anchor.cx - node.cx) * 0.12;
+          node.cy += (node.anchor.cy - node.cy) * 0.12;
+          clampNode(node);
+        }
       }
     }
     working.forEach(clampNode);
@@ -539,8 +616,9 @@ export function computeStoryMapLayout(
 
     const startX = src.cx + ux * (src.radius + 3);
     const startY = src.cy + uy * (src.radius + 3);
-    const endX = dst.cx - ux * (dst.radius + 3);
-    const endY = dst.cy - uy * (dst.radius + 3);
+    // Leave room for the directional arrowhead so it touches the perimeter cleanly.
+    const endX = dst.cx - ux * (dst.radius + 8);
+    const endY = dst.cy - uy * (dst.radius + 8);
 
     const midX = (startX + endX) / 2;
     const midY = (startY + endY) / 2;
@@ -585,7 +663,7 @@ export function computeStoryMapLayout(
 
     const labelWidth = Math.min(
       isCompact ? 118 : 148,
-      Math.max(40, estimateTextWidth(rel.label, edgeLabelFontSize) + 12)
+      Math.max(40, measurePretextWidth(rel.label, `${edgeLabelFontSize}px serif`, edgeLabelFontSize) + 12)
     );
     const labelHeight = edgeLabelFontSize + 8;
 
@@ -659,6 +737,31 @@ export function computeStoryMapLayout(
     nodes: positionedNodes,
     edges: positionedEdges,
   };
+}
+
+/**
+ * Return the subset of element keys that have not been rendered before (for ink draw-in).
+ * Keys are prefixed (`node:<id>` / `edge:<key>`) so node and edge namespaces never collide.
+ */
+export function collectNewElementKeys(
+  seen: Set<string>,
+  nodeIds: string[],
+  edgeKeys: string[]
+): Set<string> {
+  const fresh = new Set<string>();
+  for (const id of nodeIds) {
+    const key = `node:${id}`;
+    if (!seen.has(key)) {
+      fresh.add(key);
+    }
+  }
+  for (const key of edgeKeys) {
+    const edgeKey = `edge:${key}`;
+    if (!seen.has(edgeKey)) {
+      fresh.add(edgeKey);
+    }
+  }
+  return fresh;
 }
 
 export interface LayoutIssues {

@@ -384,7 +384,45 @@ body {
 .printed-page__partial {
   color: rgba(30, 26, 22, 0.56);
   transition: color 220ms var(--panna-ease), opacity 220ms var(--panna-ease);
+}
+
+.printed-page__partial-stable {
+  color: rgba(30, 26, 22, 0.66);
+}
+
+.printed-page__partial-fresh {
+  color: rgba(30, 26, 22, 0.56);
   animation: panna-wet-ink 280ms var(--panna-ease) both;
+}
+
+/* Lifted character card (marginalia) */
+.printed-page__lifted-card {
+  position: relative;
+  margin: 1.25rem auto 0;
+  max-width: 24rem;
+  padding: 0.9rem 1.1rem;
+  border: 1px solid var(--panna-hairline);
+  background-color: var(--panna-paper);
+  box-shadow: 0 1px 0 rgba(30, 26, 22, 0.06);
+  animation: panna-ink-settle 320ms var(--panna-ease) both;
+}
+
+.printed-page__lifted-name {
+  margin: 0 0 0.25rem;
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: var(--panna-vermilion);
+}
+
+.printed-page__lifted-bio {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--panna-ink);
+}
+
+.printed-page__lifted-flow {
+  display: none;
 }
 
 /* Quiet bottom margin whisper (errors / reconnect / sleep) */
@@ -732,6 +770,29 @@ body {
   transition: opacity 320ms var(--panna-ease);
 }
 
+/* Selective ink draw-in for newly added nodes/edges only (pathLength=1). */
+.story-map__ink-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: panna-ink-draw 450ms var(--panna-ease) forwards;
+}
+
+@keyframes panna-ink-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.story-map__archived {
+  margin: 0.35rem 0 0;
+  font-size: 0.82rem;
+  font-style: italic;
+  letter-spacing: 0.02em;
+  color: var(--panna-muted);
+  opacity: 0.78;
+  text-align: center;
+}
+
 .story-map__edge--dim,
 .story-map__node--dim {
   opacity: 0.2;
@@ -831,6 +892,8 @@ body {
   .printed-page__preface,
   .printed-page__final,
   .printed-page__partial,
+  .printed-page__partial-fresh,
+  .printed-page__lifted-card,
   .printed-page__whisper,
   .ink-dot,
   .ink-dot::after {
@@ -848,6 +911,12 @@ body {
 
   .ink-dot--speaking {
     opacity: 1;
+  }
+
+  .story-map__ink-draw {
+    animation: none !important;
+    stroke-dasharray: none !important;
+    stroke-dashoffset: 0 !important;
   }
 }
 
@@ -878,4 +947,133 @@ body {
   .story-map {
     padding: 2.75rem 1rem 2.5rem;
   }
+}
+
+/* ---------------- Ex Libris Flyleaf (first-run onboarding) ---------------- */
+
+.flyleaf {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: clamp(2rem, 6vh, 4rem) clamp(1.25rem, 5vw, 3rem);
+  background-color: var(--panna-paper);
+  background-image:
+    radial-gradient(ellipse at 50% 45%, transparent 56%, rgba(241, 232, 215, 0.72) 100%);
+  color: var(--panna-ink);
+  animation: panna-page-arrive var(--panna-fade-ms) var(--panna-ease) both;
+}
+
+.flyleaf__column {
+  width: min(100%, 48ch);
+  padding: clamp(2rem, 5vh, 3.25rem) clamp(1.5rem, 4vw, 2.75rem);
+  border: 1px solid var(--panna-hairline);
+  background-color: transparent;
+}
+
+.flyleaf__eyebrow {
+  margin: 0 0 0.75rem;
+  font-size: 0.75rem;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--panna-vermilion);
+}
+
+.flyleaf__title {
+  margin: 0 0 0.85rem;
+  font-size: clamp(1.5rem, 3.4vw, 1.9rem);
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--panna-ink);
+}
+
+.flyleaf__intro {
+  margin: 0 0 2rem;
+  font-size: 0.95rem;
+  font-style: italic;
+  line-height: 1.6;
+  color: var(--panna-muted);
+}
+
+.flyleaf__field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 1.5rem;
+}
+
+.flyleaf__label {
+  font-size: 0.82rem;
+  letter-spacing: 0.02em;
+  color: var(--panna-muted);
+}
+
+.flyleaf__input {
+  border: none;
+  border-bottom: 1px solid var(--panna-rule);
+  background: transparent;
+  padding: 0.35rem 0;
+  font-family: var(--panna-font-serif);
+  font-size: 1.05rem;
+  color: var(--panna-ink);
+  outline: none;
+  transition: border-color 220ms var(--panna-ease);
+}
+
+.flyleaf__input:focus {
+  border-bottom-color: var(--panna-vermilion);
+}
+
+.flyleaf__whisper {
+  margin: 0 0 1.75rem;
+  min-height: 1.4rem;
+  font-size: 0.85rem;
+  font-style: italic;
+  line-height: 1.5;
+  color: var(--panna-muted);
+}
+
+.flyleaf__link {
+  color: var(--panna-vermilion);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 0.18em;
+}
+
+.flyleaf__cue {
+  display: inline-block;
+  padding: 0.35rem 0;
+  font-size: 0.82rem;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--panna-ink);
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid var(--panna-rule);
+  transition: color 220ms var(--panna-ease), border-color 220ms var(--panna-ease);
+}
+
+.flyleaf__cue:hover,
+.flyleaf__cue:focus-visible {
+  color: var(--panna-vermilion);
+  border-bottom-color: var(--panna-vermilion);
+  outline: none;
+}
+
+.flyleaf__cancel {
+  display: inline-block;
+  margin-left: 1.5rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  color: var(--panna-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.flyleaf__cancel:hover,
+.flyleaf__cancel:focus-visible {
+  color: var(--panna-ink);
+  outline: none;
 }

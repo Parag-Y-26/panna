@@ -1,4 +1,4 @@
-export type PannaView = 'cover' | 'reading' | 'map';
+export type PannaView = 'cover' | 'flyleaf' | 'reading' | 'map';
 
 export type DotState = 'listening' | 'thinking' | 'speaking' | 'paused' | 'sleeping' | 'reconnecting';
 
@@ -117,6 +117,7 @@ export interface StoryGraph {
   relationships: StoryRelationship[];
   events: string[];
   summary_lines: string[];
+  archived_character_count?: number;
 }
 
 export interface StoryExplainResponse {
@@ -171,7 +172,6 @@ export interface DefineWordResponse {
   word: string;
   meaning: string;
   explanation_language: ExplanationLanguage;
-  translated_meaning?: string | null;
   recovered_from_error?: boolean;
 }
 
@@ -197,6 +197,6 @@ export interface RecallFeedbackResponse {
   feedback: string;
   is_last: boolean;
   correct?: boolean;
-  evidence_sentence_index?: number | null;
+  evidence_sentence_id?: string | null;
   recovered_from_error?: boolean;
 }

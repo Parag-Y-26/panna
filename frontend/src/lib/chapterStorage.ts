@@ -1,6 +1,51 @@
 import type { ExplanationLanguage, StoryGraph, TranscriptLine } from '../types/panna';
 
 export const CHAPTER_STORAGE_KEY = 'panna_chapter_v1';
+export const PROFILE_STORAGE_KEY = 'panna_profile_v1';
+
+export interface ReaderProfile {
+  version: 1;
+  companionName: string;
+}
+
+const DEFAULT_COMPANION_NAME = 'Panna';
+
+/** Persist non-sensitive reader profile (companion name only — never the API key). */
+export function saveReaderProfile(companionName: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+  try {
+    const cleaned = companionName.trim().slice(0, 32) || DEFAULT_COMPANION_NAME;
+    const payload: ReaderProfile = { version: 1, companionName: cleaned };
+    window.localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function loadReaderProfile(): ReaderProfile {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { version: 1, companionName: DEFAULT_COMPANION_NAME };
+  }
+  try {
+    const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) {
+      return { version: 1, companionName: DEFAULT_COMPANION_NAME };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || parsed.version !== 1) {
+      return { version: 1, companionName: DEFAULT_COMPANION_NAME };
+    }
+    const name =
+      typeof parsed.companionName === 'string' && parsed.companionName.trim()
+        ? parsed.companionName.trim().slice(0, 32)
+        : DEFAULT_COMPANION_NAME;
+    return { version: 1, companionName: name };
+  } catch {
+    return { version: 1, companionName: DEFAULT_COMPANION_NAME };
+  }
+}
 
 export interface SavedChapterState {
   version: 1;
@@ -24,6 +69,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Persist ONLY text state (transcript lines, story graph, locked names, language).
  * Never stores audio buffers, PCM chunks, or blobs.
+ * Only confirmed `story` lines are persisted — transient `pending`/`fading` voice
+ * commands must never become permanent story prose.
  */
 export function saveChapterState(state: SavedChapterState): void {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -32,13 +79,15 @@ export function saveChapterState(state: SavedChapterState): void {
   try {
     const payload: SavedChapterState = {
       version: 1,
-      finalLines: state.finalLines.map((line) => ({
-        id: line.id,
-        text: line.text,
-        pauseMs: line.pauseMs,
-        timestamp: line.timestamp,
-        status: line.status,
-      })),
+      finalLines: state.finalLines
+        .filter((line) => line.status === 'story')
+        .map((line) => ({
+          id: line.id,
+          text: line.text,
+          pauseMs: line.pauseMs,
+          timestamp: line.timestamp,
+          status: line.status,
+        })),
       storyGraph: state.storyGraph,
       lockedNameOverrides: state.lockedNameOverrides,
       explanationLanguage: state.explanationLanguage,
@@ -64,7 +113,7 @@ export function loadChapterState(): SavedChapterState | null {
     }
     const finalLines = Array.isArray(parsed.finalLines)
       ? (parsed.finalLines as TranscriptLine[]).filter(
-          (line) => isRecord(line) && typeof line.text === 'string'
+          (line) => isRecord(line) && typeof line.text === 'string' && line.status === 'story'
         )
       : [];
     const storyGraph = isRecord(parsed.storyGraph)

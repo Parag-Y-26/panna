@@ -12,13 +12,13 @@ from story_engine import (
 )
 
 
-async def _seed_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+async def _seed_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
     return LlmStoryPatch(
-        characters=[
+        upsert_characters=[
             StoryCharacter(id="c1", canonical_name="Ravi", aliases=[], uncertain=False, short_bio="Boy")
         ],
-        relationships=[],
-        events=["Ravi walked."],
+        add_relationships=[],
+        add_events=["Ravi walked."],
         summary_lines=["रवि चला।"],
     )
 
@@ -47,7 +47,7 @@ async def test_explain_failure_rolls_back_state() -> None:
     sid = "session-rollback-0001"
     await engine.append_paragraph(sid, "Ravi carried a lantern.")
 
-    async def failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         raise RuntimeError("upstream down")
 
     result = await engine.explain(sid, failing_llm, explanation_language="ta-IN")
@@ -72,11 +72,11 @@ async def test_locked_name_override_wins_and_preserves_id() -> None:
     engine.apply_patch(
         session,
         LlmStoryPatch(
-            characters=[
+            upsert_characters=[
                 StoryCharacter(id="c1", canonical_name="Ravi", aliases=[], uncertain=False, short_bio="Boy")
             ],
-            relationships=[],
-            events=[],
+            add_relationships=[],
+            add_events=[],
             summary_lines=[],
         ),
     )
@@ -98,9 +98,9 @@ async def test_character_cap_keeps_locked_and_cleans_dangling_edges() -> None:
     engine.apply_patch(
         session,
         LlmStoryPatch(
-            characters=many,
-            relationships=[StoryRelationship(**{"from": "c2", "to": "c1", "label": "greeted"})],
-            events=[],
+            upsert_characters=many,
+            add_relationships=[StoryRelationship(**{"from": "c2", "to": "c1", "label": "greeted"})],
+            add_events=[],
             summary_lines=["ok"],
         ),
     )
@@ -110,10 +110,32 @@ async def test_character_cap_keeps_locked_and_cleans_dangling_edges() -> None:
 
 
 @pytest.mark.asyncio
+async def test_archived_character_count_reports_hidden_cast() -> None:
+    engine = StoryEngine()
+    session = engine.get_session("session-archived-01")
+    many = [
+        StoryCharacter(id=f"c{i}", canonical_name=f"Villager{i}", aliases=[], uncertain=False, short_bio="Extra")
+        for i in range(1, 13)
+    ]
+    engine.apply_patch(
+        session,
+        LlmStoryPatch(
+            upsert_characters=many,
+            add_relationships=[],
+            add_events=[],
+            summary_lines=["ok"],
+        ),
+    )
+    graph = session.story_graph
+    assert len(graph.characters) == 8
+    assert graph.archived_character_count == 4
+
+
+@pytest.mark.asyncio
 async def test_unknown_session_does_not_allocate() -> None:
     engine = StoryEngine()
 
-    async def fail_if_called(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def fail_if_called(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         raise AssertionError("LLM must not be called on unknown empty session")
 
     who = await engine.who_is("unknown-whois-sess-01", fail_if_called, character_ref="Ravi")
@@ -129,7 +151,7 @@ async def test_recall_questions_and_feedback_use_read_text_only() -> None:
     sid = "session-recall-0001"
     await engine.append_paragraph(sid, "Ravi found a brass key near the gate.")
 
-    async def recall_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def recall_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         from schemas import LlmRecallQuestions
 
         assert "NO-SPOILER" in sys_p

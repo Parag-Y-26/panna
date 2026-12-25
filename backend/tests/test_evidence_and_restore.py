@@ -15,30 +15,32 @@ from schemas import (
 from story_engine import SessionLimitExceededError, StoryEngine
 
 
-async def _seed_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+async def _seed_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
     return LlmStoryPatch(
-        characters=[
+        upsert_characters=[
             StoryCharacter(id="c1", canonical_name="Ravi", aliases=[], uncertain=False, short_bio="Boy")
         ],
-        relationships=[StoryRelationship(**{"from": "c1", "to": "c1", "label": "self"})],
-        events=["Ravi walked."],
+        add_relationships=[StoryRelationship(**{"from": "c1", "to": "c1", "label": "self"})],
+        add_events=["Ravi walked."],
         summary_lines=["रवि चला।"],
     )
 
 
 @pytest.mark.asyncio
-async def test_recall_feedback_returns_correct_and_evidence_index() -> None:
+async def test_recall_feedback_returns_correct_and_evidence_id() -> None:
     engine = StoryEngine()
     sid = "evidence-session-0001"
-    await engine.append_paragraph(sid, "Ravi found a brass key near the gate.")
-    await engine.append_paragraph(sid, "Meera waited by the old bridge.")
+    await engine.append_paragraph(sid, "Ravi found a brass key near the gate.", sentence_id="s1")
+    await engine.append_paragraph(sid, "Meera waited by the old bridge.", sentence_id="s2")
 
-    async def feedback_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
-        assert "evidence_sentence_index" in sys_p
+    async def feedback_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
+        # Static prefix carries the numbered transcript; dynamic task carries the question.
+        assert "[s1] Ravi found a brass key near the gate." in sys_p
+        assert "evidence_sentence_id" in usr
         return LlmRecallFeedback(
             feedback="Actually, Ravi found the key near the gate.",
             correct=False,
-            evidence_sentence_index=0,
+            evidence_sentence_id="s1",
         )
 
     result = await engine.evaluate_recall_answer(
@@ -49,20 +51,20 @@ async def test_recall_feedback_returns_correct_and_evidence_index() -> None:
         question_index=0,
     )
     assert result.correct is False
-    assert result.evidence_sentence_index == 0
+    assert result.evidence_sentence_id == "s1"
 
 
 @pytest.mark.asyncio
-async def test_recall_feedback_clamps_out_of_range_evidence_index() -> None:
+async def test_recall_feedback_rejects_unknown_evidence_id() -> None:
     engine = StoryEngine()
     sid = "evidence-clamp-0001"
-    await engine.append_paragraph(sid, "Ravi found a brass key near the gate.")
+    await engine.append_paragraph(sid, "Ravi found a brass key near the gate.", sentence_id="s1")
 
-    async def feedback_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+    async def feedback_llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
         return LlmRecallFeedback(
             feedback="Not quite.",
             correct=False,
-            evidence_sentence_index=99,
+            evidence_sentence_id="s99",
         )
 
     result = await engine.evaluate_recall_answer(
@@ -72,7 +74,7 @@ async def test_recall_feedback_clamps_out_of_range_evidence_index() -> None:
         answer="Meera.",
         question_index=0,
     )
-    assert result.evidence_sentence_index is None
+    assert result.evidence_sentence_id is None
 
 
 @pytest.mark.asyncio
@@ -132,13 +134,16 @@ def test_recall_feedback_endpoint_returns_evidence_fields() -> None:
     client = TestClient(backend_main.app)
     sid = "recall-http-session-01"
     with patch.object(backend_main, "load_settings", return_value=settings):
-        client.post("/api/story/paragraph", json={"session_id": sid, "text": "Ravi found a key."})
+        client.post(
+            "/api/story/paragraph",
+            json={"session_id": sid, "text": "Ravi found a key.", "sentence_id": "s7"},
+        )
 
         async def fake_feedback(**kwargs):
             return LlmRecallFeedback(
                 feedback="Actually, Ravi found the key.",
                 correct=False,
-                evidence_sentence_index=0,
+                evidence_sentence_id="s7",
             )
 
         with patch.object(backend_main, "call_sarvam_105b_json", fake_feedback):
@@ -154,7 +159,7 @@ def test_recall_feedback_endpoint_returns_evidence_fields() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["correct"] is False
-    assert body["evidence_sentence_index"] == 0
+    assert body["evidence_sentence_id"] == "s7"
 
 
 def test_restore_endpoint_returns_state() -> None:

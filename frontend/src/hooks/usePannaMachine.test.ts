@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import source from './usePannaMachine.ts?raw';
 import {
   INITIAL_STATE,
   buildPreviouslyRecap,
@@ -7,6 +8,7 @@ import {
   selectEvidenceLineId,
   shouldAutoReturnToReading,
   shouldFoldMapOnTap,
+  storyLinesFromSaved,
 } from './usePannaMachine';
 import type { StoryGraph, TranscriptLine } from '../types/panna';
 
@@ -207,19 +209,19 @@ describe('evidence highlighting and restore', () => {
     expect(buildPreviouslyRecap({ ...graph, summary_lines: [] }, 'en-IN')).toBe('');
   });
 
-  it('selects the evidence line only for a missed answer with a valid index', () => {
+  it('selects the evidence line only for a missed answer by stable sentence id', () => {
     const lines: TranscriptLine[] = [
-      { ...LINE, id: 'l1', text: 'Ravi found a key.' },
-      { ...LINE, id: 'l2', text: 'Meera waited.' },
+      { ...LINE, id: 's1', text: 'Ravi found a key.' },
+      { ...LINE, id: 's2', text: 'Meera waited.' },
     ];
-    expect(selectEvidenceLineId({ correct: false, evidence_sentence_index: 0 }, lines)).toBe('l1');
-    expect(selectEvidenceLineId({ correct: false, evidence_sentence_index: 1 }, lines)).toBe('l2');
+    expect(selectEvidenceLineId({ correct: false, evidence_sentence_id: 's1' }, lines)).toBe('s1');
+    expect(selectEvidenceLineId({ correct: false, evidence_sentence_id: 's2' }, lines)).toBe('s2');
     // Correct answers never highlight.
-    expect(selectEvidenceLineId({ correct: true, evidence_sentence_index: 0 }, lines)).toBeNull();
-    // Out-of-range or missing indices are ignored.
-    expect(selectEvidenceLineId({ correct: false, evidence_sentence_index: 9 }, lines)).toBeNull();
-    expect(selectEvidenceLineId({ correct: false, evidence_sentence_index: -1 }, lines)).toBeNull();
-    expect(selectEvidenceLineId({ correct: false, evidence_sentence_index: null }, lines)).toBeNull();
+    expect(selectEvidenceLineId({ correct: true, evidence_sentence_id: 's1' }, lines)).toBeNull();
+    // Unknown or missing ids are ignored.
+    expect(selectEvidenceLineId({ correct: false, evidence_sentence_id: 's99' }, lines)).toBeNull();
+    expect(selectEvidenceLineId({ correct: false, evidence_sentence_id: '' }, lines)).toBeNull();
+    expect(selectEvidenceLineId({ correct: false, evidence_sentence_id: null }, lines)).toBeNull();
   });
 
   it('extracts the target word from define-word utterances', () => {
@@ -227,5 +229,46 @@ describe('evidence highlighting and restore', () => {
     expect(extractWordToDefine('Lantern ka matlab kya hai?')).toBe('Lantern');
     expect(extractWordToDefine('What is the meaning of dhundh?')).toBe('dhundh');
     expect(extractWordToDefine('Ya shabdacha arth kay?')).toBe('shabdacha');
+  });
+
+  it('keeps only confirmed story lines for restore history', () => {
+    const lines: TranscriptLine[] = [
+      { ...LINE, id: 's1', text: 'Ravi walked.', status: 'story' },
+      { ...LINE, id: 's2', text: 'What happened?', status: 'pending' },
+      { ...LINE, id: 's3', text: 'Tamil mein batao', status: 'fading' },
+    ];
+    expect(storyLinesFromSaved(lines).map((l) => l.id)).toEqual(['s1']);
+  });
+
+  it('restores locked name overrides into reducer state', () => {
+    const restored = pannaReducer(INITIAL_STATE, {
+      type: 'RESTORE_CHAPTER',
+      finalLines: [LINE],
+      storyGraph: EMPTY_GRAPH,
+      explanationLanguage: 'hi-IN',
+      lockedNameOverrides: { ravi: 'Raavi' },
+    });
+    expect(restored.lockedNameOverrides).toEqual({ ravi: 'Raavi' });
+  });
+
+  it('updates locked name overrides via SET_LOCKED_OVERRIDES', () => {
+    const updated = pannaReducer(INITIAL_STATE, {
+      type: 'SET_LOCKED_OVERRIDES',
+      overrides: { meera: 'Meena' },
+    });
+    expect(updated.lockedNameOverrides).toEqual({ meera: 'Meena' });
+  });
+});
+
+describe('persistence wiring (source invariants)', () => {
+  it('clears saved chapter state inside finishCloseBook', () => {
+    const closeBlock = source.slice(source.indexOf('const finishCloseBook'), source.indexOf('const startRecallFlow'));
+    expect(closeBlock).toContain('clearChapterState()');
+  });
+
+  it('repopulates storyHistoryRef from restored story lines in openCover', () => {
+    const openBlock = source.slice(source.indexOf('const openCover'), source.indexOf('const handlePageTap'));
+    expect(openBlock).toContain('storyHistoryRef.current = storyLines.map((line) => line.text)');
+    expect(openBlock).toContain('storyLinesFromSaved(saved.finalLines)');
   });
 });

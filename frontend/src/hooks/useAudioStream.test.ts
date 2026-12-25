@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { PcmDownsampler, sanitizeKeyterms } from './useAudioStream';
+import { describe, expect, it, vi } from 'vitest';
+import { PcmDownsampler, sanitizeKeyterms, silenceAudioElement } from './useAudioStream';
 
 describe('sanitizeKeyterms', () => {
   it('deduplicates case-insensitively and preserves first casing', () => {
@@ -36,5 +36,32 @@ describe('PcmDownsampler', () => {
     const chunks: number[] = [];
     downsampler.push(new Float32Array(512), (pcm) => chunks.push(pcm.byteLength));
     expect(chunks).toHaveLength(0);
+  });
+});
+
+describe('silenceAudioElement (barge-in cleanup)', () => {
+  it('pauses, detaches handlers, resets src and reloads the audio element', () => {
+    const pause = vi.fn();
+    const load = vi.fn();
+    const removeAttribute = vi.fn();
+    const audioEl = {
+      onended: (() => undefined) as (() => void) | null,
+      onerror: (() => undefined) as (() => void) | null,
+      pause,
+      load,
+      removeAttribute,
+    } as unknown as HTMLAudioElement;
+
+    silenceAudioElement(audioEl);
+
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(removeAttribute).toHaveBeenCalledWith('src');
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(audioEl.onended).toBeNull();
+    expect(audioEl.onerror).toBeNull();
+  });
+
+  it('is a safe no-op for null', () => {
+    expect(() => silenceAudioElement(null)).not.toThrow();
   });
 });

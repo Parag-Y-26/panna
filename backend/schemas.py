@@ -86,6 +86,19 @@ def sanitize_keyterms(raw_terms: Iterable[str]) -> list[str]:
     return cleaned
 
 
+DEFAULT_COMPANION_NAME = "Panna"
+MAX_COMPANION_NAME_LENGTH = 32
+
+
+def sanitize_companion_name(raw: str | None) -> str:
+    """Trim, strip control chars/newlines, cap at 32 chars; default to 'Panna'."""
+    if not isinstance(raw, str):
+        return DEFAULT_COMPANION_NAME
+    cleaned = "".join(ch for ch in raw if ch.isprintable() and ch not in "\r\n\t").strip()
+    cleaned = " ".join(cleaned.split())[:MAX_COMPANION_NAME_LENGTH].strip()
+    return cleaned or DEFAULT_COMPANION_NAME
+
+
 class HealthResponse(BaseModel):
     """Response body for GET /api/health (never exposes secrets)."""
 
@@ -95,6 +108,23 @@ class HealthResponse(BaseModel):
     has_api_key: bool
     sarvam_stt_model: Literal["saaras:v4"] = "saaras:v4"
     phase: Literal[1, 2, 3, 4] = 4
+
+
+class SessionStatusResponse(BaseModel):
+    """Whether a Sarvam key is available, and where it came from (never the key)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    configured: bool
+    source: Literal["cookie", "server_env", "none"]
+
+
+class SessionConfigureRequest(BaseModel):
+    """Reader submits their own Sarvam API key for BYOK cookie storage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=8, max_length=256)
 
 
 class TranscriptEvent(BaseModel):
@@ -201,6 +231,12 @@ class IntentRequest(BaseModel):
     pause_ms: int = Field(default=0, ge=0)
     app_state: AppStateName = "READING"
     known_characters: list[str] | None = Field(default=None, max_length=32)
+    companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
+
+    @field_validator("companion_name", mode="before")
+    @classmethod
+    def _sanitize_companion_name(cls, value: object) -> str:
+        return sanitize_companion_name(value if isinstance(value, str) else None)
 
     @field_validator("current_sentence")
     @classmethod
@@ -269,6 +305,7 @@ class StoryGraph(BaseModel):
     relationships: list[StoryRelationship] = Field(default_factory=list)
     events: list[str] = Field(default_factory=list)
     summary_lines: list[str] = Field(default_factory=list)
+    archived_character_count: int = Field(default=0, ge=0)
 
 
 class StoryParagraphRequest(BaseModel):
@@ -283,6 +320,7 @@ class StoryParagraphRequest(BaseModel):
     )
     text: str = Field(min_length=1, max_length=4000)
     pause_ms: int = Field(default=0, ge=0)
+    sentence_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("text")
     @classmethod
@@ -338,6 +376,12 @@ class StoryExplainRequest(BaseModel):
     new_text: str | None = Field(default=None, max_length=8000)
     explanation_language: ExplanationLanguage | None = None
     app_state: AppStateName = "READING"
+    companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
+
+    @field_validator("companion_name", mode="before")
+    @classmethod
+    def _sanitize_companion_name(cls, value: object) -> str:
+        return sanitize_companion_name(value if isinstance(value, str) else None)
 
 
 class StoryExplainResponse(BaseModel):
@@ -367,6 +411,12 @@ class StoryWhoIsRequest(BaseModel):
     )
     character: str = Field(min_length=1, max_length=120)
     utterance: str | None = Field(default=None, max_length=1000)
+    companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
+
+    @field_validator("companion_name", mode="before")
+    @classmethod
+    def _sanitize_companion_name(cls, value: object) -> str:
+        return sanitize_companion_name(value if isinstance(value, str) else None)
 
 
 class StoryWhoIsResponse(BaseModel):
@@ -444,6 +494,7 @@ class StoryRestoreRequest(BaseModel):
     )
     explanation_language: ExplanationLanguage = "hi-IN"
     read_paragraphs: list[str] = Field(default_factory=list, max_length=200)
+    sentence_ids: list[str] = Field(default_factory=list, max_length=200)
     story_graph: StoryGraph = Field(default_factory=StoryGraph)
     locked_name_overrides: dict[str, str] = Field(default_factory=dict)
 
@@ -452,13 +503,17 @@ class StoryRestoreRequest(BaseModel):
 
 
 class LlmStoryPatch(BaseModel):
-    """Validated JSON structure returned by Sarvam-105B for incremental explain."""
+    """Delta JSON structure returned by Sarvam-105B for incremental explain.
+
+    Only incremental changes from the unread slice are returned (never regenerating
+    unchanged characters, edges, or prior events).
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    characters: list[StoryCharacter] = Field(default_factory=list)
-    relationships: list[StoryRelationship] = Field(default_factory=list)
-    events: list[str] = Field(default_factory=list)
+    upsert_characters: list[StoryCharacter] = Field(default_factory=list)
+    add_relationships: list[StoryRelationship] = Field(default_factory=list)
+    add_events: list[str] = Field(default_factory=list)
     summary_lines: list[str] = Field(default_factory=list)
 
 
@@ -578,6 +633,12 @@ class RecallStartRequest(BaseModel):
         max_length=SESSION_ID_MAX_LENGTH,
         pattern=SESSION_ID_REGEX,
     )
+    companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
+
+    @field_validator("companion_name", mode="before")
+    @classmethod
+    def _sanitize_companion_name(cls, value: object) -> str:
+        return sanitize_companion_name(value if isinstance(value, str) else None)
 
 
 class RecallStartResponse(BaseModel):
@@ -606,6 +667,12 @@ class RecallFeedbackRequest(BaseModel):
     question: str = Field(min_length=1, max_length=600)
     answer: str = Field(min_length=1, max_length=1200)
     question_index: int = Field(ge=0, le=2)
+    companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
+
+    @field_validator("companion_name", mode="before")
+    @classmethod
+    def _sanitize_companion_name(cls, value: object) -> str:
+        return sanitize_companion_name(value if isinstance(value, str) else None)
 
 
 class RecallFeedbackResponse(BaseModel):
@@ -619,7 +686,7 @@ class RecallFeedbackResponse(BaseModel):
     feedback: str
     is_last: bool
     correct: bool = True
-    evidence_sentence_index: int | None = None
+    evidence_sentence_id: str | None = None
     recovered_from_error: bool = False
 
 
@@ -635,6 +702,12 @@ class DefineWordRequest(BaseModel):
     )
     word: str = Field(min_length=1, max_length=120)
     utterance: str | None = Field(default=None, max_length=1000)
+    companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
+
+    @field_validator("companion_name", mode="before")
+    @classmethod
+    def _sanitize_companion_name(cls, value: object) -> str:
+        return sanitize_companion_name(value if isinstance(value, str) else None)
 
 
 class DefineWordResponse(BaseModel):
@@ -646,7 +719,6 @@ class DefineWordResponse(BaseModel):
     word: str
     meaning: str
     explanation_language: ExplanationLanguage
-    translated_meaning: str | None = None
     recovered_from_error: bool = False
 
 
@@ -678,7 +750,7 @@ class LlmRecallFeedback(BaseModel):
 
     feedback: str = Field(min_length=1, max_length=400)
     correct: bool = True
-    evidence_sentence_index: int | None = None
+    evidence_sentence_id: str | None = None
 
 
 class LlmWordMeaning(BaseModel):
