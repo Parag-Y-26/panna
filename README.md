@@ -18,10 +18,10 @@
 
 ## App Preview
 
-| Closed Book Cover | Live Reading Page (Zero-Button UI) |
-| :---: | :---: |
-| ![Panna Book Cover](docs/assets/book-cover.jpg) | ![Panna Live Reading Page](docs/assets/reading-page.jpg) |
-| *Tap the debossed **पन्ना / Panna** cover to open the book.* | *Warm cream paper (`#FAF5EB`), iron-gall ink (`#1E1A16`), a single vermilion status dot (`#B54230`), and natural voice prompts.* |
+| Closed Book Cover | Ex Libris — Dynamic Customization (BYOK) | Live Reading Page (Zero-Button UI) |
+| :---: | :---: | :---: |
+| ![Panna Book Cover](docs/assets/book-cover.jpg) | ![Ex Libris Customization](docs/assets/ex-libris-setup.jpg) | ![Panna Live Reading Page](docs/assets/reading-page.jpg) |
+| *Tap the debossed **पन्ना / Panna** cover to open the book.* | *Personalize your book's name and add your own Sarvam API key — stored only in a private, encrypted `HttpOnly` cookie.* | *Warm cream paper (`#FAF5EB`), iron-gall ink (`#1E1A16`), a single vermilion status dot (`#B54230`), and natural voice prompts.* |
 
 <!-- Optional: Uncomment once you add a Story Map screenshot
 | Live Spoiler-Free SVG Story Map |
@@ -42,11 +42,14 @@ Reading a book in a language you are still learning breaks your flow every time 
 
 ## Key Features
 
+### Dynamic Book Customization ("Ex Libris — This book is yours")
+- **Personalize Your Companion:** Name your book/reading companion on the flyleaf (`FlyleafSetup`). Your custom name is debossed onto the book cover and dynamically propagated into **Sarvam Prism** wake-word detection and **StoryEngine** prompts.
+- **Bring Your Own Key (BYOK) Cookie Vault:** Enter your own Sarvam API key directly on the flyleaf (with a direct link to the Sarvam Dashboard). The key is validated live via `/text-lid`, encrypted with **Fernet AEAD** (AES-128-CBC + HMAC-SHA256), and stored strictly in a private `HttpOnly; SameSite=Strict` cookie — never in browser storage. BYOK sessions also bypass the shared global rate cap.
+
 ### Voice-First, Zero-Button Experience
 - **Book-Like Minimalism:** Opens from a debossed book cover into a single cream-paper page with one vermilion state dot (`InkDot`) showing listening/thinking/speaking state.
 - **Quoted-Dialogue Protection:** Reading dialogue aloud (e.g., *"Explain in English"* or *"Bas, aaj ke liye itna"* inside a story) stays printed as prose and never misfires as a command.
 - **Half-Duplex Voice:** While Panna speaks, outgoing microphone PCM frames are strictly dropped so it never transcribes itself. Tap anywhere to interrupt and resume reading.
-- **Ex Libris BYOK Onboarding:** On first launch (`FlyleafSetup`), readers can personalize their companion's name and optionally enter their own Sarvam API key — validated live via `/text-lid` and stored in an **encrypted `HttpOnly` cookie vault** (`Fernet` AES-128-CBC + HMAC-SHA256).
 
 ### Spoiler-Free Story Intelligence
 - **Live SVG Story Map:** Ask *"Wait, what just happened?"* (or press `Spacebar` in noisy environments) and the page morphs into a custom-laid-out SVG character and relationship graph (`MAX_ACTIVE_CHARACTERS = 8`) with anchored positions, directional arrows, and selective ink draw-in animations.
