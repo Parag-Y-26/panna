@@ -57,15 +57,21 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [x] Offline verification passed: all 11 Bulbul speakers verified in `sarvamai==0.1.52`, exact 1-retry LLM failure + old-map preservation test, in-memory WAV chunking/concat test, 3-question recall + language-preserving reset, half-duplex/interrupt/WS-drop audit, `py_compile`, `tsc --noEmit`, and `npm run build`
 - [ ] Live end-to-end audio check: confirm Bulbul TTS playback, echo gate, tap-to-interrupt, and 3-question recall aloud in browser once `SARVAM_API_KEY` is added to `backend/.env`
 
-## Phase 5: Automated Acceptance Suite & Submission README (Offline Complete — Live Key Pending)
-> Note: Live Sarvam checks (`smoke_test.py`, `eval_prism.py`, `test_acceptance.py` live rows) await the user creating `backend/.env` with `SARVAM_API_KEY`.
+## Phase 5: Automated Acceptance Suite, Hardening & Submission Docs (Offline Complete — Live Key Pending)
+> Note: Live Sarvam checks (`smoke_test.py`, `eval_prism.py`, `test_acceptance.py` live rows) await the user creating `backend/.env` with `SARVAM_API_KEY`. See `docs/HACKATHON_ASSESSMENT.md` for full feature inventory, competition expectations, and Day 1 execution rating.
 
 - [x] Build automated acceptance suite (`backend/test_acceptance.py`) covering every "Done when" criterion with honest `PASS` / `FAIL` / `PENDING` table (zero fake live passes)
 - [x] Write submission-ready `README.md` (pitch, link placeholders, architecture, Sarvam stack table, setup commands, supported languages including `od-IN` note)
+- [x] Security hardening F-02 (`backend/story_engine.py`, `backend/main.py`): bounded LRU/TTL sessions (`500`, `1h`), `peek_session()`, paragraph/char/event/char caps (HTTP `413`), and regex backslash override fix
+- [x] Security hardening F-01 / P-01 (`Dockerfile`, `render.yaml`, `backend/.env.example`, `backend/sarvam_client.py`, `backend/main.py`): restricted `--forwarded-allow-ips`, `_get_client_ip()`, bounded HTTP `429` rate limits, WS `Origin` check, concurrent WS caps, `8 KB` text cap, `update_keyterms` cooldown, and `3600s` max WS lifetime
+- [x] Security hardening F-03 (`backend/schemas.py`, `backend/main.py`, `frontend/src/types/panna.ts`, `frontend/src/hooks/useAudioStream.ts`, `frontend/src/hooks/usePannaMachine.ts`): strict `^[A-Za-z0-9_-]{16,128}$` `session_id` (zero `"default"`), `X-Panna-Session-Id` header on `/api/story/state`, WS `init` control frame (5s timeout, PCM gated until sent), and `crypto.getRandomValues` fallback
+- [x] Defense-in-depth hardening (`backend/main.py`, `backend/sarvam_client.py`, `backend/requirements.txt`, `render.yaml`): HTTP security headers + CSP (verified 0 console errors in browser), `ENV=production` same-origin CORS default, and exact pinned Python versions (`test_acceptance.py` `13 PASS | 0 FAIL | 5 PENDING`)
+- [x] Push repo and hardening updates to GitHub (`https://github.com/Parag-Y-26/panna`, commits `c27c3ab` and `af549f9`)
+- [x] Record Day 1 feature inventory, hackathon expectations, honest ratings, and Top 3 next steps in `docs/HACKATHON_ASSESSMENT.md`
 - [ ] Run live `smoke_test.py`, `eval_prism.py` (`>= 36/40`, `0` false closes), and `test_acceptance.py` with real `SARVAM_API_KEY` in `backend/.env`
 - [ ] Complete manual browser checks before recording demo video (mic + speakers, English/Hindi/Marathi reading, tap-to-interrupt, sleep/wake, close-book recall)
-- [ ] Stretch features (word meanings on request, `localStorage` "Previously…" recap, typographic character-name lift) — held pending user confirmation after live checks pass
+- [ ] Stretch features (word meanings on request, `localStorage` chapter index / `"Previously…"` recap, evidence-line highlight, typographic character-name lift) — held pending user confirmation after live checks pass
 
 ## Phase 6: Future / Hackathon Readiness
-- [ ] Run `docker build` on a Docker-enabled host, deploy via `render.yaml`, and fill live URL in `README.md`
-- [ ] Record demo video and submit feedback form
+- [ ] Run `docker build` on a Docker-enabled host, deploy via `render.yaml` (target Dec 27), set `FORWARDED_ALLOW_IPS`, and fill live URL in `README.md`
+- [ ] Commit daily (Dec 25–29), post 2 updates/day, record 90–120s demo video, and submit feedback form
