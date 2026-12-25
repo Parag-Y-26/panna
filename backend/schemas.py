@@ -13,6 +13,9 @@ MAX_KEYTERM_LENGTH = 64
 MAX_ACTIVE_CHARACTERS = 8
 MAX_SUMMARY_LINES = 3
 MAX_RELATIONSHIP_WORDS = 3
+SESSION_ID_MIN_LENGTH = 16
+SESSION_ID_MAX_LENGTH = 128
+SESSION_ID_REGEX = r"^[A-Za-z0-9_-]{16,128}$"
 
 ExplanationLanguage = Literal[
     "hi-IN",
@@ -145,6 +148,32 @@ class KeytermsControl(BaseModel):
         return sanitize_keyterms(str_items)
 
 
+class InitControl(BaseModel):
+    """First client control frame on WS /ws/stt carrying session_id and optional keyterms."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["init"]
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
+    keyterms: list[str] = Field(default_factory=list)
+
+    @field_validator("keyterms", mode="before")
+    @classmethod
+    def _validate_and_sanitize_init_keyterms(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("keyterms must be a list of strings")
+        str_items = [item for item in value if isinstance(item, str)]
+        if len(str_items) != len(value):
+            raise ValueError("keyterms entries must be strings")
+        return sanitize_keyterms(str_items)
+
+
 class PingControl(BaseModel):
     """Client keepalive frame."""
 
@@ -161,7 +190,11 @@ class IntentRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     current_sentence: str = Field(min_length=1, max_length=2000)
     previous_two_sentences: list[str] = Field(default_factory=list, max_length=2)
     pause_ms: int = Field(default=0, ge=0)
@@ -242,7 +275,11 @@ class StoryParagraphRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     text: str = Field(min_length=1, max_length=4000)
     pause_ms: int = Field(default=0, ge=0)
 
@@ -260,7 +297,11 @@ class StoryLanguageRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     explanation_language: str = Field(min_length=1, max_length=64)
 
 
@@ -288,7 +329,11 @@ class StoryExplainRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     new_text: str | None = Field(default=None, max_length=8000)
     explanation_language: ExplanationLanguage | None = None
     app_state: AppStateName = "READING"
@@ -314,7 +359,11 @@ class StoryWhoIsRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     character: str = Field(min_length=1, max_length=120)
     utterance: str | None = Field(default=None, max_length=1000)
 
@@ -338,7 +387,11 @@ class StoryFixNameRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     utterance: str = Field(min_length=1, max_length=1000)
 
     @field_validator("utterance")
@@ -468,7 +521,11 @@ class ConfirmCloseRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     utterance: str = Field(min_length=1, max_length=1000)
 
     @field_validator("utterance")
@@ -495,7 +552,11 @@ class RecallStartRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
 
 
 class RecallStartResponse(BaseModel):
@@ -516,7 +577,11 @@ class RecallFeedbackRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     question: str = Field(min_length=1, max_length=600)
     answer: str = Field(min_length=1, max_length=1200)
     question_index: int = Field(ge=0, le=2)
@@ -540,7 +605,11 @@ class StoryResetRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
     keep_language: bool = True
 
 

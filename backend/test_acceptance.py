@@ -20,17 +20,21 @@ import os
 import re
 import subprocess
 import sys
+import time
 import typing
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from starlette.websockets import WebSocketDisconnect
 from unittest.mock import patch
 
 import httpx
 from sarvamai.text_to_speech.client import TextToSpeechClient
 
 import eval_prism
+import main as backend_main
 import sarvam_client
+from fastapi.testclient import TestClient
 from schemas import (
     ExplanationLanguage,
     LlmStoryPatch,
@@ -39,8 +43,20 @@ from schemas import (
     LlmTranslatedRelationship,
     StoryCharacter,
     StoryRelationship,
+    StoryStateResponse,
 )
-from story_engine import SUPPORTED_LANGUAGE_LABELS, StoryEngine
+from story_engine import (
+    MAX_ALL_CHARACTERS,
+    MAX_ALL_EVENTS,
+    MAX_READ_PARAGRAPHS,
+    MAX_SESSION_TEXT_CHARS,
+    MAX_SESSIONS,
+    SESSION_TTL_SECONDS,
+    SUPPORTED_LANGUAGE_LABELS,
+    SessionLimitExceededError,
+    StoryEngine,
+    _apply_text_overrides,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = REPO_ROOT / "frontend"
@@ -145,7 +161,8 @@ def _check_security_and_no_audio(api_key: str | None) -> CheckResult:
             )
             tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
             for rel in tracked:
-                if rel.endswith(".env") or "/.env" in rel:
+                name = Path(rel).name
+                if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
                     issues.append(f"tracked .env file: {rel}")
                 if Path(rel).suffix.lower() in AUDIO_EXTENSIONS:
                     issues.append(f"tracked audio file: {rel}")
@@ -381,6 +398,646 @@ async def _check_resilience_offline() -> CheckResult:
     )
 
 
+def _check_unknown_session_no_alloc() -> CheckResult:
+    backend_main.story_engine._sessions.clear()
+    client = TestClient(backend_main.app)
+    unknown_id = "unknown-session-0001"
+    unsup_id = "unknown-unsup-0001"
+    pop_id = "session-to-pop-0001"
+
+    before = len(backend_main.story_engine._sessions)
+    r_state = client.get("/api/story/state", headers={"X-Panna-Session-Id": unknown_id})
+    StoryStateResponse.model_validate(r_state.json())
+    after_state = len(backend_main.story_engine._sessions)
+
+    r_unsup = client.post(
+        "/api/story/language",
+        json={"session_id": unsup_id, "explanation_language": "fr-FR"},
+    )
+    after_unsup = len(backend_main.story_engine._sessions)
+
+    # Verify reset with keep_language=False pops an existing session instead of keeping an empty shell.
+    backend_main.story_engine.append_paragraph(pop_id, "Ravi walked.")
+    assert pop_id in backend_main.story_engine._sessions
+    r_reset = client.post("/api/story/reset", json={"session_id": pop_id, "keep_language": False})
+    after_reset_pop = (
+        pop_id not in backend_main.story_engine._sessions
+        and len(backend_main.story_engine._sessions) == 0
+    )
+
+    # Verify reset with keep_language=True preserves language and refreshes last_accessed on live session.
+    eng = StoryEngine()
+    sess = eng.get_session("keep-me")
+    sess.explanation_language = "ta-IN"
+    sess.read_paragraphs.append("One line.")
+    old_ts = time.monotonic() - 120.0
+    sess.last_accessed = old_ts
+    eng.reset_session_preserve_language("keep-me", keep_language=True)
+    refreshed = eng._sessions["keep-me"]
+    reset_keep_ok = (
+        refreshed.explanation_language == "ta-IN"
+        and refreshed.read_paragraphs == []
+        and refreshed.last_accessed > old_ts
+    )
+
+    # Verify reset on a TTL-expired session pops it rather than resurrecting stale state.
+    expired_sess = eng.get_session("expired-reset")
+    expired_sess.last_accessed = time.monotonic() - (SESSION_TTL_SECONDS + 10.0)
+    eng.reset_session_preserve_language("expired-reset", keep_language=True)
+    expired_popped_ok = "expired-reset" not in eng._sessions
+
+    ok = (
+        r_state.status_code == 200
+        and r_state.json()["session_id"] == unknown_id
+        and before == 0
+        and after_state == 0
+        and r_unsup.status_code == 200
+        and r_unsup.json()["supported"] is False
+        and after_unsup == 0
+        and r_reset.status_code == 200
+        and after_reset_pop
+        and reset_keep_ok
+        and expired_popped_ok
+    )
+    return CheckResult(
+        "Unknown GET/reset avoids session leak",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"state={after_state}, unsup={after_unsup}, pop_ok={after_reset_pop}, "
+            f"keep_ok={reset_keep_ok}, expired_pop_ok={expired_popped_ok}"
+        ),
+    )
+
+
+def _check_session_lru_and_ttl_eviction() -> CheckResult:
+    eng = StoryEngine()
+    base_time = 10_000.0
+
+    with patch("story_engine.time.monotonic", return_value=base_time):
+        for idx in range(MAX_SESSIONS):
+            sess = eng.get_session(f"s{idx}")
+            # Give deterministic ascending access timestamps so s0 is oldest initially.
+            sess.last_accessed = base_time + idx * 0.001
+
+    # Refresh s0 so s1 becomes the true LRU entry.
+    with patch("story_engine.time.monotonic", return_value=base_time + 10.0):
+        assert eng.peek_session("s0") is not None
+
+    with patch("story_engine.time.monotonic", return_value=base_time + 11.0):
+        for idx in range(MAX_SESSIONS, MAX_SESSIONS + 25):
+            eng.get_session(f"s{idx}")
+
+    lru_cap_ok = len(eng._sessions) == MAX_SESSIONS
+    s0_kept = "s0" in eng._sessions
+    s1_evicted = "s1" not in eng._sessions
+
+    # TTL eviction removes sessions idle longer than SESSION_TTL_SECONDS.
+    with patch("story_engine.time.monotonic", return_value=base_time + SESSION_TTL_SECONDS + 20.0):
+        stale_peek = eng.peek_session("s0")
+        eng._evict_stale_sessions()
+    ttl_ok = stale_peek is None and len(eng._sessions) == 0
+
+    ok = lru_cap_ok and s0_kept and s1_evicted and ttl_ok
+    return CheckResult(
+        "Session LRU & TTL eviction bounds",
+        "offline",
+        "PASS" if ok else "FAIL",
+        f"cap_ok={lru_cap_ok} ({MAX_SESSIONS}), s0_kept={s0_kept}, s1_evicted={s1_evicted}, ttl_ok={ttl_ok}",
+    )
+
+
+async def _check_per_session_caps_and_http_413() -> CheckResult:
+    eng = StoryEngine()
+
+    # 1. Paragraph count cap (200) on append_paragraph & explain.
+    for idx in range(MAX_READ_PARAGRAPHS):
+        eng.append_paragraph("p-cap", f"Line {idx}")
+    para_append_rejected = False
+    try:
+        eng.append_paragraph("p-cap", "One too many")
+    except SessionLimitExceededError:
+        para_append_rejected = True
+
+    async def dummy_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+        raise AssertionError("LLM must not be called after transcript cap rejection")
+
+    para_explain_rejected = False
+    prev_lang = eng.get_session("p-cap").explanation_language
+    try:
+        await eng.explain("p-cap", dummy_llm, new_text="Overflow line", explanation_language="ta-IN")
+    except SessionLimitExceededError:
+        para_explain_rejected = True
+    no_corrupt_para = (
+        len(eng.get_session("p-cap").read_paragraphs) == MAX_READ_PARAGRAPHS
+        and eng.get_session("p-cap").explanation_language == prev_lang
+    )
+
+    # 2. Total character cap (64_000) on append_paragraph & explain.
+    chunk = "a" * 3200
+    for _ in range(MAX_SESSION_TEXT_CHARS // 3200):
+        eng.append_paragraph("c-cap", chunk)
+    char_append_rejected = False
+    try:
+        eng.append_paragraph("c-cap", "x")
+    except SessionLimitExceededError:
+        char_append_rejected = True
+    char_explain_rejected = False
+    try:
+        await eng.explain("c-cap", dummy_llm, new_text="x")
+    except SessionLimitExceededError:
+        char_explain_rejected = True
+    no_corrupt_char = eng.get_session("c-cap").total_text_chars() <= MAX_SESSION_TEXT_CHARS
+
+    # 3. HTTP 413 mapping via FastAPI TestClient.
+    backend_main.story_engine._sessions.clear()
+    http_cap_id = "http-cap-session-001"
+    for idx in range(MAX_READ_PARAGRAPHS):
+        backend_main.story_engine.append_paragraph(http_cap_id, f"P{idx}")
+    client = TestClient(backend_main.app)
+    r_413_para = client.post("/api/story/paragraph", json={"session_id": http_cap_id, "text": "Extra"})
+    with patch.object(
+        backend_main,
+        "load_settings",
+        return_value=sarvam_client.BackendSettings(
+            sarvam_api_key="test-key",
+            sarvam_stt_model="saaras:v4",
+            sarvam_prism_model="sarvam-prism",
+            sarvam_llm_model="sarvam-105b",
+            intent_confidence_threshold=0.7,
+            cors_origins=["http://localhost:5173"],
+            sleep_timeout_seconds=120,
+            env_file_exists=False,
+        ),
+    ):
+        r_413_explain = client.post(
+            "/api/story/explain",
+            json={"session_id": http_cap_id, "new_text": "Extra"},
+        )
+    backend_main.story_engine._sessions.clear()
+
+    # 4. Event & character caps in apply_patch (locked character preserved, dangling edges cleaned).
+    sess = eng.get_session("graph-cap")
+    locked_char = StoryCharacter(id="c1", canonical_name="Raavi", aliases=[], uncertain=False, short_bio="Hero")
+    sess.all_characters["c1"] = locked_char
+    sess.locked_character_ids.add("c1")
+    sess.character_recency["c1"] = 0
+    many_chars = [
+        StoryCharacter(id=f"c{i}", canonical_name=f"Villager{i}", aliases=[], uncertain=False, short_bio="Extra")
+        for i in range(2, MAX_ALL_CHARACTERS + 15)
+    ]
+    many_events = [f"Event {i}" for i in range(MAX_ALL_EVENTS + 30)]
+    many_rels = [StoryRelationship(**{"from": "c2", "to": "c1", "label": "greeted"})]
+    eng.apply_patch(
+        sess,
+        LlmStoryPatch(characters=many_chars, relationships=many_rels, events=many_events, summary_lines=["ok"]),
+    )
+    events_cap_ok = len(sess.all_events) == MAX_ALL_EVENTS and sess.all_events[-1] == f"Event {MAX_ALL_EVENTS + 29}"
+    chars_cap_ok = len(sess.all_characters) == MAX_ALL_CHARACTERS and "c1" in sess.all_characters
+    dangling_clean_ok = ("c2", "c1") not in sess.all_relationships  # c2 was oldest non-locked -> evicted
+
+    ok = (
+        para_append_rejected
+        and para_explain_rejected
+        and no_corrupt_para
+        and char_append_rejected
+        and char_explain_rejected
+        and no_corrupt_char
+        and r_413_para.status_code == 413
+        and r_413_explain.status_code == 413
+        and events_cap_ok
+        and chars_cap_ok
+        and dangling_clean_ok
+    )
+    return CheckResult(
+        "Per-session & prompt caps (HTTP 413)",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"para_413={r_413_para.status_code}, explain_413={r_413_explain.status_code}, "
+            f"events={len(sess.all_events)}/{MAX_ALL_EVENTS}, chars={len(sess.all_characters)}/{MAX_ALL_CHARACTERS}"
+        ),
+    )
+
+
+def _check_regex_override_backslash_safety() -> CheckResult:
+    out_1 = _apply_text_overrides("Ravi met Meera near the gate.", {"ravi": r"Ra\1vi", "meera": r"\g<0>a"})
+    expected_ok = out_1 == r"Ra\1vi met \g<0>a near the gate."
+
+    eng = StoryEngine()
+    sess = eng.get_session("regex-safe")
+    sess.all_characters["c1"] = StoryCharacter(
+        id="c1",
+        canonical_name="Ravi",
+        aliases=[],
+        uncertain=False,
+        short_bio="Ravi carried a lamp.",
+    )
+    sess.all_events.append("Ravi opened the door.")
+    sess.rebuild_active_graph(summary_lines=["Ravi arrived."])
+    graph = eng.apply_name_override(sess, "Ravi", r"Ra\1\g<0>vi")
+
+    override_ok = (
+        graph.characters[0].canonical_name == r"Ra\1\g<0>vi"
+        and graph.characters[0].short_bio == r"Ra\1\g<0>vi carried a lamp."
+        and graph.events == [r"Ra\1\g<0>vi opened the door."]
+        and graph.summary_lines == [r"Ra\1\g<0>vi arrived."]
+    )
+    ok = expected_ok and override_ok
+    return CheckResult(
+        "Regex override handles \\1 and \\g<0>",
+        "offline",
+        "PASS" if ok else "FAIL",
+        f"direct_ok={expected_ok}, override_ok={override_ok}",
+    )
+
+
+def _check_http_rate_limit_and_proxy_trust() -> CheckResult:
+    # 1. Verify Dockerfile restricts forwarded-allow-ips and never uses '*'.
+    dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    docker_ok = (
+        '--forwarded-allow-ips=\\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\\"' in dockerfile_text
+        and "--forwarded-allow-ips='*'" not in dockerfile_text
+        and '--forwarded-allow-ips=\\"*\\"' not in dockerfile_text
+        and '--forwarded-allow-ips="*"' not in dockerfile_text
+    )
+
+    # 2. Verify _get_client_ip ignores spoofed X-Forwarded-For and relies on client.host.
+    class _FakeClient:
+        host = "198.51.100.42"
+
+    class _FakeReq:
+        client = _FakeClient()
+        headers = {"x-forwarded-for": "1.2.3.4"}
+
+    ip_ok = backend_main._get_client_ip(_FakeReq()) == "198.51.100.42"  # type: ignore[arg-type]
+
+    # 3. Verify HTTP 429 + Retry-After on LLM, TTS, and paragraph endpoints.
+    backend_main.rate_limiter.reset()
+    client = TestClient(backend_main.app)
+    tight_settings = sarvam_client.BackendSettings(
+        sarvam_api_key=None,
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+        rate_limit_llm_per_ip=2,
+        rate_limit_llm_global=10,
+        rate_limit_tts_per_ip=2,
+        rate_limit_tts_global=10,
+        rate_limit_paragraph_per_ip=2,
+    )
+    with patch.object(backend_main, "load_settings", return_value=tight_settings):
+        # First 2 pass rate limit (hit 503 missing_api_key); 3rd returns 429 + Retry-After.
+        rl_sid = "rate-limit-sess-0001"
+        r1 = client.post("/api/intent", json={"session_id": rl_sid, "current_sentence": "Hello."})
+        r2 = client.post("/api/intent", json={"session_id": rl_sid, "current_sentence": "World."})
+        r3 = client.post("/api/intent", json={"session_id": rl_sid, "current_sentence": "Blocked."})
+        llm_429_ok = (
+            r1.status_code == 503
+            and r2.status_code == 503
+            and r3.status_code == 429
+            and r3.json()["detail"] == {
+                "code": "rate_limited",
+                "message": "Too many requests. Please pause briefly.",
+            }
+            and int(r3.headers.get("Retry-After", "0")) >= 1
+        )
+
+        t1 = client.post("/api/tts", json={"text": "नमस्ते", "language_code": "hi-IN"})
+        t2 = client.post("/api/tts", json={"text": "नमस्ते", "language_code": "hi-IN"})
+        t3 = client.post("/api/tts", json={"text": "नमस्ते", "language_code": "hi-IN"})
+        tts_429_ok = (
+            t1.status_code == 503
+            and t2.status_code == 503
+            and t3.status_code == 429
+            and t3.json()["detail"]["code"] == "rate_limited"
+            and int(t3.headers.get("Retry-After", "0")) >= 1
+        )
+
+        p1 = client.post("/api/story/paragraph", json={"session_id": rl_sid, "text": "One."})
+        p2 = client.post("/api/story/paragraph", json={"session_id": rl_sid, "text": "Two."})
+        p3 = client.post("/api/story/paragraph", json={"session_id": rl_sid, "text": "Three."})
+        para_429_ok = (
+            p1.status_code == 200
+            and p2.status_code == 200
+            and p3.status_code == 429
+            and p3.json()["detail"]["code"] == "rate_limited"
+            and int(p3.headers.get("Retry-After", "0")) >= 1
+        )
+
+    # 4. Verify limiter bounds memory under IP flood and enforces global limit.
+    tiny = backend_main._SlidingWindowLimiter(window_seconds=60.0, max_buckets=10)
+    for i in range(40):
+        tiny.check_and_record("llm", f"10.0.0.{i}", per_ip_limit=5, global_limit=500)
+    bucket_bound_ok = len(tiny._buckets) <= 10
+
+    g_lim = backend_main._SlidingWindowLimiter(window_seconds=60.0, max_buckets=20)
+    g1, _ = g_lim.check_and_record("tts", "10.0.0.1", per_ip_limit=10, global_limit=2)
+    g2, _ = g_lim.check_and_record("tts", "10.0.0.2", per_ip_limit=10, global_limit=2)
+    g3, g_retry = g_lim.check_and_record("tts", "10.0.0.3", per_ip_limit=10, global_limit=2)
+    global_ok = g1 and g2 and (not g3) and g_retry >= 1
+
+    backend_main.rate_limiter.reset()
+    backend_main.story_engine._sessions.clear()
+
+    ok = (
+        docker_ok
+        and ip_ok
+        and llm_429_ok
+        and tts_429_ok
+        and para_429_ok
+        and bucket_bound_ok
+        and global_ok
+    )
+    return CheckResult(
+        "Proxy trust & HTTP 429 rate limits",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"docker={docker_ok}, ip={ip_ok}, llm429={llm_429_ok}, tts429={tts_429_ok}, "
+            f"para429={para_429_ok}, bound={bucket_bound_ok}, global={global_ok}"
+        ),
+    )
+
+
+def _check_ws_origin_caps_and_controls() -> CheckResult:
+    fake_settings = sarvam_client.BackendSettings(
+        sarvam_api_key="test-key",
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+    )
+
+    class _FakeProxy:
+        update_calls = 0
+
+        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+            self._emit_event = emit_event
+
+        async def connect(self) -> bool:
+            return True
+
+        async def send_audio(self, pcm_bytes: bytes) -> None:
+            return None
+
+        async def update_keyterms(self, keyterms) -> bool:
+            _FakeProxy.update_calls += 1
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    client = TestClient(backend_main.app)
+    backend_main._ws_connections_global = 0
+    backend_main._ws_connections_by_ip.clear()
+
+    with (
+        patch.object(backend_main, "load_settings", return_value=fake_settings),
+        patch.object(backend_main, "SaarasRealtimeProxy", _FakeProxy),
+    ):
+        # 1. Disallowed Origin, spoofed suffix, and null Origin are rejected pre-accept.
+        bad_origins_rejected = True
+        for bad_origin in (
+            "https://evil.example",
+            "http://127.0.0.1:8000.evil.example",
+            "null",
+        ):
+            rejected = False
+            try:
+                with client.websocket_connect(
+                    "/ws/stt",
+                    headers={"origin": bad_origin, "host": "127.0.0.1:8000"},
+                ):
+                    pass
+            except WebSocketDisconnect as exc:
+                rejected = exc.code == 1008
+            if not rejected:
+                bad_origins_rejected = False
+
+        # 2. Allowed Vite dev origin & same-origin production host pass Origin check (with init frame).
+        with client.websocket_connect(
+            "/ws/stt",
+            headers={"origin": "http://127.0.0.1:5173", "host": "127.0.0.1:8000"},
+        ) as ws:
+            ws.send_json({"type": "init", "session_id": "ws-vite-session-0001"})
+            ws.send_json({"type": "ping"})
+            vite_ok = ws.receive_json().get("type") == "pong"
+
+        with client.websocket_connect(
+            "/ws/stt",
+            headers={"origin": "https://panna.example.com", "host": "panna.example.com"},
+        ) as ws:
+            ws.send_json({"type": "init", "session_id": "ws-same-origin-00001"})
+            ws.send_json({"type": "ping"})
+            same_origin_ok = ws.receive_json().get("type") == "pong"
+
+        # 3. Oversized text control frame (> 8 KB) rejected before json.loads; rapid update_keyterms limited.
+        _FakeProxy.update_calls = 0
+        with client.websocket_connect(
+            "/ws/stt",
+            headers={"origin": "http://127.0.0.1:5173", "host": "127.0.0.1:8000"},
+        ) as ws:
+            ws.send_json({"type": "init", "session_id": "ws-ctrl-session-0001", "keyterms": ["Ravi"]})
+            ws.send_text("x" * (backend_main.MAX_WS_TEXT_FRAME_BYTES + 200))
+            oversized_evt = ws.receive_json()
+            oversized_ok = (
+                oversized_evt.get("type") == "error"
+                and oversized_evt.get("code") == "frame_too_large"
+            )
+
+            ws.send_json({"type": "update_keyterms", "keyterms": ["Ravi"]})
+            ws.send_json({"type": "update_keyterms", "keyterms": ["Meera"]})
+            rl_evt = ws.receive_json()
+            keyterms_rl_ok = (
+                _FakeProxy.update_calls == 1
+                and rl_evt.get("type") == "error"
+                and rl_evt.get("code") == "rate_limited"
+            )
+
+        # 4. Concurrent per-IP cap (MAX_WS_PER_IP = 3) rejects 4th socket and cleans up counters.
+        with (
+            client.websocket_connect("/ws/stt") as ws1,
+            client.websocket_connect("/ws/stt") as ws2,
+            client.websocket_connect("/ws/stt") as ws3,
+        ):
+            ws1.send_json({"type": "init", "session_id": "ws-cap-session-00001"})
+            ws2.send_json({"type": "init", "session_id": "ws-cap-session-00002"})
+            ws3.send_json({"type": "init", "session_id": "ws-cap-session-00003"})
+            fourth_rejected = False
+            try:
+                with client.websocket_connect("/ws/stt"):
+                    pass
+            except WebSocketDisconnect as exc:
+                fourth_rejected = exc.code == 1008
+            ws1.send_json({"type": "ping"})
+            ws2.send_json({"type": "ping"})
+            ws3.send_json({"type": "ping"})
+            all_alive = (
+                ws1.receive_json().get("type") == "pong"
+                and ws2.receive_json().get("type") == "pong"
+                and ws3.receive_json().get("type") == "pong"
+            )
+
+        # 5. Global cap (MAX_WS_GLOBAL = 20) rejects new connections cleanly.
+        backend_main._ws_connections_global = backend_main.MAX_WS_GLOBAL
+        global_rejected = False
+        try:
+            with client.websocket_connect("/ws/stt"):
+                pass
+        except WebSocketDisconnect as exc:
+            global_rejected = exc.code == 1008
+        backend_main._ws_connections_global = 0
+
+    cleanup_ok = (
+        backend_main._ws_connections_global == 0
+        and len(backend_main._ws_connections_by_ip) == 0
+    )
+    ok = (
+        bad_origins_rejected
+        and vite_ok
+        and same_origin_ok
+        and oversized_ok
+        and keyterms_rl_ok
+        and fourth_rejected
+        and all_alive
+        and global_rejected
+        and cleanup_ok
+    )
+    return CheckResult(
+        "WS Origin, caps, 8KB & keyterms RL",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"bad_orig={bad_origins_rejected}, vite={vite_ok}, same={same_origin_ok}, "
+            f"8kb={oversized_ok}, kt_rl={keyterms_rl_ok}, ip_cap={fourth_rejected}, "
+            f"glob_cap={global_rejected}, clean={cleanup_ok}"
+        ),
+    )
+
+
+def _check_session_id_isolation() -> CheckResult:
+    backend_main.rate_limiter.reset()
+    client = TestClient(backend_main.app)
+
+    # 1. HTTP routes reject omitted, short, "default", and invalid session_id with 422.
+    bad_ids = (None, "", "abc", "default", "bad id!@#", "a" * 129)
+    http_ok = True
+    for bad in bad_ids:
+        state_headers = {} if bad is None else {"X-Panna-Session-Id": bad}
+        if client.get("/api/story/state", headers=state_headers).status_code != 422:
+            http_ok = False
+        body = {"text": "Line."} if bad is None else {"session_id": bad, "text": "Line."}
+        if client.post("/api/story/paragraph", json=body).status_code != 422:
+            http_ok = False
+        intent_body = (
+            {"current_sentence": "Hello."}
+            if bad is None
+            else {"session_id": bad, "current_sentence": "Hello."}
+        )
+        if client.post("/api/intent", json=intent_body).status_code != 422:
+            http_ok = False
+        reset_body = {} if bad is None else {"session_id": bad}
+        if client.post("/api/story/reset", json=reset_body).status_code != 422:
+            http_ok = False
+
+    # 2. WS /ws/stt closes with 1008 when init frame is invalid, non-init, binary-first, or timed out.
+    fake_settings = sarvam_client.BackendSettings(
+        sarvam_api_key="test-key",
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+    )
+
+    class _NoopProxy:
+        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+            pass
+
+        async def connect(self) -> bool:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    ws_reject_ok = True
+    with (
+        patch.object(backend_main, "load_settings", return_value=fake_settings),
+        patch.object(backend_main, "SaarasRealtimeProxy", _NoopProxy),
+    ):
+        for bad_frame in (
+            {"type": "ping"},
+            {"type": "init", "session_id": "short"},
+            {"type": "init", "session_id": "default"},
+            {"type": "init", "session_id": "invalid id!@#$%^&*"},
+            {"type": "init"},
+        ):
+            with client.websocket_connect("/ws/stt") as ws:
+                ws.send_json(bad_frame)
+                evt = ws.receive_json()
+                closed_1008 = False
+                try:
+                    ws.receive_json()
+                except WebSocketDisconnect as exc:
+                    closed_1008 = exc.code == 1008
+                if evt.get("code") != "invalid_session_id" or not closed_1008:
+                    ws_reject_ok = False
+
+        # Binary frame sent before init must close with 1008.
+        with client.websocket_connect("/ws/stt") as ws:
+            ws.send_bytes(b"\x00\x00" * 16)
+            evt = ws.receive_json()
+            closed_1008 = False
+            try:
+                ws.receive_json()
+            except WebSocketDisconnect as exc:
+                closed_1008 = exc.code == 1008
+            if evt.get("code") != "invalid_session_id" or not closed_1008:
+                ws_reject_ok = False
+
+        # Timeout waiting for init frame closes with 1008.
+        with patch.object(backend_main, "WS_INIT_TIMEOUT_SECONDS", 0.05):
+            with client.websocket_connect("/ws/stt") as ws:
+                evt = ws.receive_json()
+                closed_1008 = False
+                try:
+                    ws.receive_json()
+                except WebSocketDisconnect as exc:
+                    closed_1008 = exc.code == 1008
+                if evt.get("code") != "invalid_session_id" or not closed_1008:
+                    ws_reject_ok = False
+
+    # 3. Verify frontend removed session_id from WS URL, gates PCM on init, and drops Math.random().
+    audio_src = (FRONTEND_DIR / "src" / "hooks" / "useAudioStream.ts").read_text(encoding="utf-8")
+    machine_src = (FRONTEND_DIR / "src" / "hooks" / "usePannaMachine.ts").read_text(encoding="utf-8")
+    fe_ok = (
+        "params.set('session_id'" not in audio_src
+        and "type: 'init'" in audio_src
+        and "!wsInitSentRef.current" in audio_src
+        and "crypto.getRandomValues" in machine_src
+        and "Math.random" not in machine_src
+    )
+
+    backend_main.rate_limiter.reset()
+    ok = http_ok and ws_reject_ok and fe_ok
+    return CheckResult(
+        "Session ID isolation (422/1008/init/CSPRNG)",
+        "offline",
+        "PASS" if ok else "FAIL",
+        f"http422={http_ok}, ws1008={ws_reject_ok}, fe_init_csprng={fe_ok}",
+    )
+
+
 async def _check_live_prism_eval(api_key: str, model: str, threshold: float) -> list[CheckResult]:
     results: list[CheckResult] = []
     correct = 0
@@ -524,6 +1181,13 @@ async def _run_all() -> int:
         await _check_dialogue_and_language_offline(),
         await _check_11_langs_contract_offline(),
         await _check_resilience_offline(),
+        _check_unknown_session_no_alloc(),
+        _check_session_lru_and_ttl_eviction(),
+        await _check_per_session_caps_and_http_413(),
+        _check_regex_override_backslash_safety(),
+        _check_http_rate_limit_and_proxy_trust(),
+        _check_ws_origin_caps_and_controls(),
+        _check_session_id_isolation(),
     ]
 
     # Run offline eval_prism schema check as well.

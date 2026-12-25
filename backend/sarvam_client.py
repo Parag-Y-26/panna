@@ -74,6 +74,11 @@ PLACEHOLDER_KEYS = {"", "your_sarvam_api_key_here", "replace_me"}
 DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 DEFAULT_SLEEP_TIMEOUT_SECONDS = 120
 DEFAULT_INTENT_CONFIDENCE_THRESHOLD = 0.7
+DEFAULT_RATE_LIMIT_LLM_PER_IP = 60
+DEFAULT_RATE_LIMIT_LLM_GLOBAL = 300
+DEFAULT_RATE_LIMIT_TTS_PER_IP = 20
+DEFAULT_RATE_LIMIT_TTS_GLOBAL = 100
+DEFAULT_RATE_LIMIT_PARAGRAPH_PER_IP = 120
 STT_SAMPLE_RATE = 16000
 STT_ENCODING = "linear16"
 STT_LANGUAGE_CODE = "auto"
@@ -172,6 +177,11 @@ class BackendSettings:
     cors_origins: list[str]
     sleep_timeout_seconds: int
     env_file_exists: bool
+    rate_limit_llm_per_ip: int = DEFAULT_RATE_LIMIT_LLM_PER_IP
+    rate_limit_llm_global: int = DEFAULT_RATE_LIMIT_LLM_GLOBAL
+    rate_limit_tts_per_ip: int = DEFAULT_RATE_LIMIT_TTS_PER_IP
+    rate_limit_tts_global: int = DEFAULT_RATE_LIMIT_TTS_GLOBAL
+    rate_limit_paragraph_per_ip: int = DEFAULT_RATE_LIMIT_PARAGRAPH_PER_IP
 
     @property
     def has_api_key(self) -> bool:
@@ -191,14 +201,18 @@ def _parse_probability(raw: str | None, default: float) -> float:
 
 
 def _parse_cors_origins(raw: str | None) -> list[str]:
+    is_production = os.getenv("ENV", "").strip().lower() == "production"
     if not raw:
-        return list(DEFAULT_CORS_ORIGINS)
+        # In production without explicit CORS_ORIGINS, allow same-origin only (never localhost:5173).
+        return [] if is_production else list(DEFAULT_CORS_ORIGINS)
     origins = [
         item.strip().rstrip("/")
         for item in raw.split(",")
         if item.strip() and item.strip() != "*"
     ]
-    return origins or list(DEFAULT_CORS_ORIGINS)
+    if origins:
+        return origins
+    return [] if is_production else list(DEFAULT_CORS_ORIGINS)
 
 
 def _parse_positive_int(raw: str | None, default: int) -> int:
@@ -240,6 +254,26 @@ def load_settings() -> BackendSettings:
             DEFAULT_SLEEP_TIMEOUT_SECONDS,
         ),
         env_file_exists=env_exists,
+        rate_limit_llm_per_ip=_parse_positive_int(
+            os.getenv("RATE_LIMIT_LLM_PER_IP"),
+            DEFAULT_RATE_LIMIT_LLM_PER_IP,
+        ),
+        rate_limit_llm_global=_parse_positive_int(
+            os.getenv("RATE_LIMIT_LLM_GLOBAL"),
+            DEFAULT_RATE_LIMIT_LLM_GLOBAL,
+        ),
+        rate_limit_tts_per_ip=_parse_positive_int(
+            os.getenv("RATE_LIMIT_TTS_PER_IP"),
+            DEFAULT_RATE_LIMIT_TTS_PER_IP,
+        ),
+        rate_limit_tts_global=_parse_positive_int(
+            os.getenv("RATE_LIMIT_TTS_GLOBAL"),
+            DEFAULT_RATE_LIMIT_TTS_GLOBAL,
+        ),
+        rate_limit_paragraph_per_ip=_parse_positive_int(
+            os.getenv("RATE_LIMIT_PARAGRAPH_PER_IP"),
+            DEFAULT_RATE_LIMIT_PARAGRAPH_PER_IP,
+        ),
     )
 
 

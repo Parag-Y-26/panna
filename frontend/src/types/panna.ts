@@ -70,6 +70,7 @@ export interface ErrorEvent {
 export type ServerEvent = TranscriptEvent | StatusEvent | ErrorEvent;
 
 export type ClientControlMessage =
+  | { type: 'init'; session_id: string; keyterms?: string[] }
   | { type: 'ping' }
   | { type: 'update_keyterms'; keyterms: string[] };
 

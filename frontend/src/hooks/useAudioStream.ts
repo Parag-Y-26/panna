@@ -20,7 +20,7 @@ interface LegacyWindow extends Window {
 }
 
 export interface UseAudioStreamOptions {
-  sessionId?: string;
+  sessionId: string;
   sleepTimeoutMs?: number;
   onEvent: (event: ServerEvent) => void;
   onSleep: () => void;
@@ -63,18 +63,9 @@ function sanitizeKeyterms(rawTerms: string[]): string[] {
   return cleaned;
 }
 
-function buildSttWebSocketUrl(keyterms: string[], sessionId?: string): string {
+function buildSttWebSocketUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const base = `${protocol}//${window.location.host}/ws/stt`;
-  const params = new URLSearchParams();
-  if (sessionId) {
-    params.set('session_id', sessionId);
-  }
-  if (keyterms.length > 0) {
-    params.set('keyterms', JSON.stringify(keyterms));
-  }
-  const query = params.toString();
-  return query ? `${base}?${query}` : base;
+  return `${protocol}//${window.location.host}/ws/stt`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -238,6 +229,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   const keytermsRef = useRef<string[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsInitSentRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const playbackResolveRef = useRef<((completed: boolean) => void) | null>(null);
@@ -294,6 +286,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   }, []);
 
   const closeSocket = useCallback(() => {
+    wsInitSentRef.current = false;
     const socket = wsRef.current;
     wsRef.current = null;
     if (!socket) {
@@ -319,9 +312,13 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
 
   const sendControlMessage = useCallback((message: ClientControlMessage) => {
     const socket = wsRef.current;
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(message));
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
     }
+    if (message.type !== 'init' && !wsInitSentRef.current) {
+      return;
+    }
+    socket.send(JSON.stringify(message));
   }, []);
 
   const stopPlayback = useCallback(() => {
@@ -427,8 +424,8 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
 
   const sendPcmChunk = useCallback(
     (buffer: ArrayBuffer, rms: number) => {
-      // Half-duplex gate: strictly drop outgoing mic PCM while Panna is speaking.
-      if (!activeRef.current || sleepingRef.current || mutedRef.current) {
+      // Half-duplex gate: strictly drop outgoing mic PCM while Panna is speaking or before init.
+      if (!activeRef.current || sleepingRef.current || mutedRef.current || !wsInitSentRef.current) {
         return;
       }
       if (rms >= LOCAL_SPEECH_RMS_THRESHOLD) {
@@ -491,14 +488,24 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
 
     closeSocket();
 
-    const socket = new WebSocket(buildSttWebSocketUrl(keytermsRef.current, sessionId));
+    const socket = new WebSocket(buildSttWebSocketUrl());
     socket.binaryType = 'arraybuffer';
+    wsInitSentRef.current = false;
     wsRef.current = socket;
 
     socket.onopen = () => {
       if (wsRef.current !== socket) {
         return;
       }
+      // Send session_id + initial keyterms in the first control frame (never in the URL).
+      socket.send(
+        JSON.stringify({
+          type: 'init',
+          session_id: sessionId,
+          keyterms: keytermsRef.current,
+        })
+      );
+      wsInitSentRef.current = true;
       if (pingTimerRef.current !== null) {
         window.clearInterval(pingTimerRef.current);
       }
@@ -556,6 +563,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     socket.onclose = () => {
       if (wsRef.current === socket) {
         wsRef.current = null;
+        wsInitSentRef.current = false;
       }
       if (pingTimerRef.current !== null) {
         window.clearInterval(pingTimerRef.current);

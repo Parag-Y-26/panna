@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -40,6 +41,18 @@ from schemas import (
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+# Bounded in-memory session & per-session growth caps (F-02 DoS / prompt-inflation protection).
+MAX_SESSIONS = 500
+SESSION_TTL_SECONDS = 3600
+MAX_READ_PARAGRAPHS = 200
+MAX_SESSION_TEXT_CHARS = 64_000
+MAX_ALL_EVENTS = 200
+MAX_ALL_CHARACTERS = 64
+
+
+class SessionLimitExceededError(ValueError):
+    """Raised when appending text would exceed per-session transcript caps."""
 
 LlmJsonCallable = Callable[
     [str, str, str, dict[str, Any], type[TModel]],
@@ -302,7 +315,7 @@ def _apply_text_overrides(text: str, overrides: dict[str, str]) -> str:
         if not wrong_key or _norm(right) == wrong_key:
             continue
         pattern = re.compile(rf"(?<!\w){re.escape(wrong_key)}(?!\w)", re.IGNORECASE)
-        updated = pattern.sub(right, updated)
+        updated = pattern.sub(lambda _: right, updated)
     return updated
 
 
@@ -358,6 +371,22 @@ class StorySession:
     locked_character_ids: set[str] = field(default_factory=set)
     next_char_seq: int = 1
     update_tick: int = 0
+    last_accessed: float = field(default_factory=time.monotonic)
+
+    def total_text_chars(self) -> int:
+        return sum(len(paragraph) for paragraph in self.read_paragraphs)
+
+    def ensure_can_append_paragraph(self, text: str) -> None:
+        if len(self.read_paragraphs) >= MAX_READ_PARAGRAPHS:
+            raise SessionLimitExceededError(
+                f"Session reached maximum of {MAX_READ_PARAGRAPHS} read paragraphs. "
+                "Close or reset the chapter to continue."
+            )
+        if self.total_text_chars() + len(text) > MAX_SESSION_TEXT_CHARS:
+            raise SessionLimitExceededError(
+                f"Session reached maximum transcript size of {MAX_SESSION_TEXT_CHARS} characters. "
+                "Close or reset the chapter to continue."
+            )
 
     def next_character_id(self) -> str:
         while True:
@@ -472,27 +501,69 @@ class StorySession:
 
 
 class StoryEngine:
-    """Thread-safe-enough single-process asyncio store for Phase 2 sessions."""
+    """Thread-safe-enough single-process asyncio store for Phase 2+ sessions."""
 
     def __init__(self) -> None:
         self._sessions: dict[str, StorySession] = {}
 
-    def get_session(self, session_id: str) -> StorySession:
+    def _evict_stale_sessions(self, *, reserve_slot: bool = False) -> None:
+        now = time.monotonic()
+        stale_keys = [
+            key
+            for key, session in self._sessions.items()
+            if (now - session.last_accessed) > SESSION_TTL_SECONDS
+        ]
+        for key in stale_keys:
+            self._sessions.pop(key, None)
+
+        limit = max(0, MAX_SESSIONS - 1 if reserve_slot else MAX_SESSIONS)
+        if len(self._sessions) > limit:
+            ordered = sorted(
+                self._sessions.items(),
+                key=lambda item: item[1].last_accessed,
+            )
+            to_evict = len(self._sessions) - limit
+            for key, _ in ordered[:to_evict]:
+                self._sessions.pop(key, None)
+
+    def peek_session(self, session_id: str) -> StorySession | None:
+        """Return an existing live session without inserting a new entry."""
         key = session_id.strip() or "default"
         session = self._sessions.get(key)
         if session is None:
-            session = StorySession(session_id=key)
-            self._sessions[key] = session
+            return None
+        now = time.monotonic()
+        if (now - session.last_accessed) > SESSION_TTL_SECONDS:
+            self._sessions.pop(key, None)
+            return None
+        session.last_accessed = now
+        return session
+
+    def get_session(self, session_id: str) -> StorySession:
+        key = session_id.strip() or "default"
+        now = time.monotonic()
+        existing = self._sessions.get(key)
+        if existing is not None:
+            if (now - existing.last_accessed) <= SESSION_TTL_SECONDS:
+                existing.last_accessed = now
+                return existing
+            self._sessions.pop(key, None)
+
+        self._evict_stale_sessions(reserve_slot=True)
+        session = StorySession(session_id=key, last_accessed=time.monotonic())
+        self._sessions[key] = session
         return session
 
     def reset_session(self, session_id: str) -> None:
         self._sessions.pop(session_id.strip() or "default", None)
 
     def append_paragraph(self, session_id: str, text: str) -> StoryStateResponse:
-        session = self.get_session(session_id)
         cleaned = text.strip()
-        if cleaned:
-            session.read_paragraphs.append(cleaned)
+        if not cleaned:
+            return self.get_state(session_id)
+        session = self.get_session(session_id)
+        session.ensure_can_append_paragraph(cleaned)
+        session.read_paragraphs.append(cleaned)
         return self.get_state(session_id)
 
     def set_explanation_language(
@@ -505,7 +576,17 @@ class StoryEngine:
         return self.get_state(session_id)
 
     def get_state(self, session_id: str) -> StoryStateResponse:
-        session = self.get_session(session_id)
+        key = session_id.strip() or "default"
+        session = self.peek_session(key)
+        if session is None:
+            return StoryStateResponse(
+                session_id=key,
+                explanation_language="hi-IN",
+                paragraph_count=0,
+                story_graph=StoryGraph(),
+                locked_name_overrides={},
+                keyterms=[],
+            )
         return StoryStateResponse(
             session_id=session.session_id,
             explanation_language=session.explanation_language,
@@ -645,6 +726,29 @@ class StoryEngine:
             if _norm(patched) not in {_norm(ev) for ev in session.all_events}:
                 session.all_events.append(patched)
 
+        if len(session.all_events) > MAX_ALL_EVENTS:
+            session.all_events = session.all_events[-MAX_ALL_EVENTS:]
+
+        if len(session.all_characters) > MAX_ALL_CHARACTERS:
+            # Evict oldest non-locked characters first; never evict locked characters unless all are locked.
+            evict_candidates = sorted(
+                session.all_characters.keys(),
+                key=lambda cid: (
+                    1 if cid in session.locked_character_ids else 0,
+                    session.character_recency.get(cid, 0),
+                    cid,
+                ),
+            )
+            excess = len(session.all_characters) - MAX_ALL_CHARACTERS
+            evicted_ids = set(evict_candidates[:excess])
+            for cid in evicted_ids:
+                session.all_characters.pop(cid, None)
+                session.character_recency.pop(cid, None)
+                session.locked_character_ids.discard(cid)
+            for edge_key in list(session.all_relationships.keys()):
+                if edge_key[0] in evicted_ids or edge_key[1] in evicted_ids:
+                    session.all_relationships.pop(edge_key, None)
+
         return session.rebuild_active_graph(summary_lines=patch.summary_lines)
 
     def apply_name_override(
@@ -710,15 +814,17 @@ class StoryEngine:
         session = self.get_session(session_id)
         previous_index_before_explain = session.last_explained_index
 
-        if explanation_language is not None:
-            session.explanation_language = explanation_language
-
         if new_text is not None and new_text.strip():
             cleaned_new = new_text.strip()
+            session.ensure_can_append_paragraph(cleaned_new)
+            if explanation_language is not None:
+                session.explanation_language = explanation_language
             session.read_paragraphs.append(cleaned_new)
             newly_processed = cleaned_new
             session.last_explained_index = len(session.read_paragraphs)
         else:
+            if explanation_language is not None:
+                session.explanation_language = explanation_language
             unread = session.read_paragraphs[session.last_explained_index :]
             newly_processed = "\n\n".join(unread).strip()
             session.last_explained_index = len(session.read_paragraphs)
@@ -801,7 +907,9 @@ class StoryEngine:
         utterance: str | None = None,
     ) -> StoryWhoIsResponse:
         """Explain one character strictly from text read aloud so far."""
-        session = self.get_session(session_id)
+        key = session_id.strip() or "default"
+        existing = self.peek_session(key)
+        session = existing if existing is not None else StorySession(session_id=key)
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[session.explanation_language]
         matched = session.resolve_character(character_ref)
 
@@ -975,24 +1083,29 @@ class StoryEngine:
         If requested_language is unsupported, keeps the current language unchanged and
         returns a polite message in the active explanation language.
         """
-        session = self.get_session(session_id)
+        key = session_id.strip() or "default"
         requested = requested_language.strip()
+        existing = self.peek_session(key)
 
         if requested not in SUPPORTED_LANGUAGE_LABELS:
-            current_lang = session.explanation_language
+            current_lang: ExplanationLanguage = (
+                existing.explanation_language if existing is not None else "hi-IN"
+            )
             polite = POLITE_UNSUPPORTED_MESSAGES[current_lang]
             return StoryLanguageResponse(
-                session_id=session.session_id,
+                session_id=key,
                 supported=False,
                 changed=False,
                 translated=False,
                 explanation_language=current_lang,
                 requested_language=requested,
                 polite_message=polite,
-                story_graph=session.story_graph,
-                locked_name_overrides=session.display_overrides(),
-                keyterms=session.get_keyterms(),
+                story_graph=existing.story_graph if existing is not None else StoryGraph(),
+                locked_name_overrides=existing.display_overrides() if existing is not None else {},
+                keyterms=existing.get_keyterms() if existing is not None else [],
             )
+
+        session = existing if existing is not None else self.get_session(key)
 
         target_lang: ExplanationLanguage = requested  # type: ignore[assignment]
         previous_lang = session.explanation_language
@@ -1103,11 +1216,17 @@ class StoryEngine:
 
     def reset_session_preserve_language(self, session_id: str, *, keep_language: bool = True) -> None:
         key = session_id.strip() or "default"
-        existing = self._sessions.get(key)
-        saved_lang: ExplanationLanguage = (
-            existing.explanation_language if existing and keep_language else "hi-IN"
+        if not keep_language:
+            self._sessions.pop(key, None)
+            return
+        existing = self.peek_session(key)
+        if existing is None:
+            return
+        self._sessions[key] = StorySession(
+            session_id=key,
+            explanation_language=existing.explanation_language,
+            last_accessed=time.monotonic(),
         )
-        self._sessions[key] = StorySession(session_id=key, explanation_language=saved_lang)
 
     async def generate_recall_questions(
         self,
@@ -1115,7 +1234,9 @@ class StoryEngine:
         llm_json_fn: LlmJsonCallable[LlmRecallQuestions],
     ) -> RecallStartResponse:
         """Generate 3 short spoiler-free recall questions strictly from read_paragraphs."""
-        session = self.get_session(session_id)
+        key = session_id.strip() or "default"
+        existing = self.peek_session(key)
+        session = existing if existing is not None else StorySession(session_id=key)
         lang = session.explanation_language
         read_so_far = "\n\n".join(session.read_paragraphs).strip()
         if not read_so_far:
@@ -1186,7 +1307,9 @@ class StoryEngine:
         question_index: int,
     ) -> RecallFeedbackResponse:
         """Give a concise, warm 1-sentence spoken response strictly grounded in read_paragraphs."""
-        session = self.get_session(session_id)
+        key = session_id.strip() or "default"
+        existing = self.peek_session(key)
+        session = existing if existing is not None else StorySession(session_id=key)
         lang = session.explanation_language
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
         system_prompt = (
