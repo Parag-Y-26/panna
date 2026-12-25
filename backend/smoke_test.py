@@ -10,8 +10,6 @@ import sys
 from collections.abc import Awaitable, Callable
 
 import httpx
-from websockets.exceptions import InvalidStatus, WebSocketException
-
 from sarvam_client import (
     ODIA_LANGUAGE_CODE,
     SARVAM_CHAT_URL,
@@ -28,6 +26,7 @@ from sarvam_client import (
     check_sarvam_105b_endpoint,
     load_settings,
 )
+from websockets.exceptions import InvalidStatus, WebSocketException
 
 CheckFn = Callable[[str], Awaitable[str]]
 
@@ -59,6 +58,16 @@ async def run_smoke_tests() -> int:
         (f"{SARVAM_PRISM_MODEL} (POST)", SARVAM_PRISM_URL, check_prism_endpoint),
         (f"{SARVAM_LLM_MODEL} (POST)", SARVAM_CHAT_URL, check_sarvam_105b_endpoint),
         (f"{SARVAM_TTS_MODEL} (POST, {ODIA_LANGUAGE_CODE})", SARVAM_TTS_URL, check_bulbul_tts_endpoint),
+        (
+            f"{SARVAM_TTS_MODEL} (POST, ml-IN)",
+            SARVAM_TTS_URL,
+            lambda key: check_bulbul_tts_endpoint(key, language_code="ml-IN"),
+        ),
+        (
+            f"{SARVAM_TTS_MODEL} (POST, od-IN)",
+            SARVAM_TTS_URL,
+            lambda key: check_bulbul_tts_endpoint(key, language_code="od-IN"),
+        ),
     ]
 
     if not settings.has_api_key or settings.sarvam_api_key is None:
@@ -67,13 +76,13 @@ async def run_smoke_tests() -> int:
             print(f"[SKIP] {label} -> {endpoint} (set SARVAM_API_KEY in backend/.env)")
         return 0
 
-    print("")
+    print()
     failures = 0
     for label, endpoint, check in checks:
         try:
             detail = await check(settings.sarvam_api_key)
             print(f"[PASS] {label} -> {endpoint} ({detail})")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - CLI reports per-endpoint failures
             failures += 1
             print(f"[FAIL] {label} -> {endpoint} ({_format_error(exc)})")
 
@@ -86,7 +95,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nSmoke test interrupted.")
         exit_code = 130
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - CLI top-level error boundary
         print(f"[FAIL] Smoke test runner error: {_format_error(exc)}")
         exit_code = 1
     sys.exit(exit_code)

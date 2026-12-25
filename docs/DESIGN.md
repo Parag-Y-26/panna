@@ -12,10 +12,8 @@ Panna is a zero-button, voice-first web reading companion shaped like a single p
 
 ## 3. Core Experience Flow
 1. **Closed Book Cover**: Warm cloth/paper book cover with title *पन्ना / Panna* and one quiet subtitle. A single tap opens the book and turns on the microphone and audio. (Mic stays off until tapped.)
-2. **Book Index (Personal Table of Contents)**: Inside the cover is a printed chapter index listing every story/session **you** have read aloud (stored in browser `localStorage`; zero login, zero pre-loaded books).
-   - First visit (0 chapters): Shows a short printed preface with example spoken phrases and invites you to start reading ("New Chapter").
-   - Returning visit: Say a chapter name or "New Chapter" (or tap a printed line) to open it.
-   - Reopening an existing chapter triggers a short spoken **"Previously…"** recap (strictly from read text) and continues its text and story map.
+2. **Ephemeral Session (No Book Index)**: Sessions are ephemeral and live in backend memory keyed by a per-tab `session_id`; there is **no** browser `localStorage`/`sessionStorage`/`IndexedDB` persistence and no chapter index. Refreshing starts a fresh session.
+   - First visit: Shows a short printed preface with example spoken phrases and invites you to start reading.
 3. **Printed Reading Page**: Spoken sentences appear live like ink on cotton paper, with automatic language detection. Nothing else is on screen except one small vermilion ink dot showing state.
 4. **Voice Intent Understanding**: After each finished sentence, Sarvam Prism classifies it with no fixed command words needed ("Panna" is optional). Sentences appear as spoken; if Prism classifies one as a request, it softly fades off the page.
 5. **Story Map View**: Asking for an explanation transitions the single page (the only big motion) into a custom SVG story map:
@@ -24,29 +22,24 @@ Panna is a zero-button, voice-first web reading companion shaped like a single p
    - Key events listed down the margin.
    - Short summary (max 3 lines) in the reader's explanation language.
    - Panna speaks the explanation aloud. **Stays on the story map until the reader asks via voice to return to reading.**
-6. **On-Demand Oral Q&A (No Compulsion)**:
-   - Closing a chapter does **not** force a quiz.
-   - Whenever the reader asks for Q&A / quiz / recall by voice, Prism routes to Q&A.
-   - If the reader did not specify how many questions, Panna asks aloud how many they want.
-   - `sarvam-105b` prepares questions strictly from paragraphs read so far (zero spoilers) and asks them **one by one**.
-   - **Right answer**: Brief encouraging feedback, then the next question.
-   - **Wrong answer**: Panna flips back to the **printed page**, highlights the **exact evidence sentence** in muted vermilion ink wash, and explains aloud where the reader went wrong.
-   - Reader can stop/exit Q&A anytime by voice.
-7. **Close Chapter / Sleep**:
-   - Asking to stop/close triggers a spoken confirmation first. Once confirmed, the chapter closes back to the Book Index.
+6. **Close-Book Recall Flow (3 Questions)**:
+   - Asking to stop/close triggers a spoken confirmation first (`CONFIRM_CLOSE`). Declining returns to reading with zero state loss.
+   - Once confirmed, Panna enters `RECALL`: `sarvam-105b` generates **3 short spoiler-free recall questions** strictly from `read_paragraphs`, speaks each question, listens to the answer, and gives warm 1-sentence feedback.
+   - After the 3rd question, the book closes back to the cover.
+7. **Sleep**:
    - 2 minutes of silence puts Panna to sleep (pauses mic stream to save credits). A single tap on the page wakes it.
 
 ## 4. Features
 ### In Scope (v1)
 - Closed cover + tap-to-enable audio/mic.
-- Personal printed **Book Index** of user-read chapters (`localStorage`), with auto-titling and **"Previously…"** spoken recap on reopen.
+- Ephemeral in-memory sessions (zero browser storage; per-tab `session_id`).
 - Live transcription with automatic language detection (`language_code=auto`, `mode=codemix`, dynamic `keyterms`).
 - Zero-button voice intent routing across English, 10 Indian languages, and Hinglish.
-- Incremental custom SVG story map (all characters shown, scaled gently as cast grows; aliases merged; `?` for uncertain; 1–3 word labels; margin events; max 3 summary lines).
+- Incremental custom SVG story map (max 8 active characters; aliases merged; `?` for uncertain; 1–3 word labels; margin events; max 3 summary lines).
 - Spoken explanations in 11 languages (`hi-IN` default, `bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `od-IN`, `pa-IN`, `ta-IN`, `te-IN`, `en-IN`).
 - "Who is this?" (highlights circle + speaks summary of that character) and voice name correction (reader always wins).
 - Pause / Resume reading by voice.
-- On-demand oral Q&A with question-count prompt, one-by-one grading, and **evidence-line highlighting on wrong answers**.
+- Close-book confirmation followed by a 3-question spoiler-free recall flow.
 - Tap to interrupt while Panna speaks; hidden `Space` key shortcut triggers Explain for noisy demos.
 
 ### Deferred Backlog (After Core Passes Checks)

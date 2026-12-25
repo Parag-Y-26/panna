@@ -11,7 +11,9 @@ import re
 import time
 import wave
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlencode
@@ -20,9 +22,6 @@ import httpx
 import websockets
 from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
-from websockets.asyncio.client import ClientConnection, connect as ws_connect
-from websockets.exceptions import InvalidStatus, WebSocketException
-
 from schemas import (
     AppStateName,
     ConfirmCloseResponse,
@@ -36,6 +35,9 @@ from schemas import (
     sanitize_keyterms,
     utc_now_iso,
 )
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import InvalidStatus, WebSocketException
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -47,23 +49,29 @@ SARVAM_STT_WS_URL = "wss://api.sarvam.ai/speech-to-text-realtime/ws"
 SARVAM_STT_MODEL = "saaras:v4"
 SARVAM_PRISM_URL = "https://api.sarvam.ai/v2/systemone"
 SARVAM_PRISM_MODEL = "sarvam-prism"
-SARVAM_CHAT_URL = "https://api.sarvam.ai/v1/chat/completions"
+SARVAM_CHAT_URL = "https://api.sarvam.ai/v2/chat/completions"
 SARVAM_LLM_MODEL = "sarvam-105b"
 SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+SARVAM_TRANSLATE_URL = "https://api.sarvam.ai/translate"
+SARVAM_TRANSLATE_MODEL = "mayura:v1"
+SARVAM_TTS_STREAM_URL = "https://api.sarvam.ai/text-to-speech/stream"
 SARVAM_TTS_MODEL = "bulbul:v4-flash"
 SARVAM_TTS_DEFAULT_SPEAKER = "shubh_enhi_ads"
 SARVAM_TTS_MAX_CHARS = 2400
 ODIA_LANGUAGE_CODE = "od-IN"
 
-# Verified persona speaker IDs from sarvamai==0.1.52 TextToSpeechClient.convert.
+# Verified bulbul:v4-flash persona speaker IDs (`<name>_<language>_<style>`).
+# Never use bare bulbul:v3 short names (e.g. "roopa") — they return HTTP 400 on v4-flash.
+# No dedicated ml/od v4 personas exist in the catalog, so both use the verified
+# cross-language v4 persona `roopa_hi_narration`.
 BULBUL_SPEAKERS_BY_LANGUAGE: dict[ExplanationLanguage, str] = {
     "hi-IN": "roopa_hi_narration",
     "bn-IN": "roopa_bn_conversational",
     "gu-IN": "pooja_gu_conversational",
     "kn-IN": "chaitra_kn_narration",
-    "ml-IN": "roopa",
+    "ml-IN": "roopa_hi_narration",
     "mr-IN": "mrunal_mr_narration",
-    "od-IN": "roopa",
+    "od-IN": "roopa_hi_narration",
     "pa-IN": "harpreet_pa_narration",
     "ta-IN": "gokul_ta_narration",
     "te-IN": "kavitha_te_narration",
@@ -74,11 +82,34 @@ PLACEHOLDER_KEYS = {"", "your_sarvam_api_key_here", "replace_me"}
 DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 DEFAULT_SLEEP_TIMEOUT_SECONDS = 120
 DEFAULT_INTENT_CONFIDENCE_THRESHOLD = 0.7
+
+# Per-intent Prism confidence thresholds (tunable after running eval_prism.py).
+# `close` is stricter so quoted story dialogue never prematurely closes the book.
+INTENT_THRESHOLD_CLOSE = 0.85
+INTENT_THRESHOLD_DEFAULT = 0.70
+INTENT_THRESHOLDS: dict[IntentName, float] = {
+    "story": 0.0,
+    "explain": INTENT_THRESHOLD_DEFAULT,
+    "change_language": INTENT_THRESHOLD_DEFAULT,
+    "who_is": INTENT_THRESHOLD_DEFAULT,
+    "fix_name": INTENT_THRESHOLD_DEFAULT,
+    "define_word": INTENT_THRESHOLD_DEFAULT,
+    "pause": INTENT_THRESHOLD_DEFAULT,
+    "resume": INTENT_THRESHOLD_DEFAULT,
+    "close": INTENT_THRESHOLD_CLOSE,
+}
 DEFAULT_RATE_LIMIT_LLM_PER_IP = 60
-DEFAULT_RATE_LIMIT_LLM_GLOBAL = 300
+# Global caps protect the shared 1,000-credit hackathon budget from spikes/abandoned tabs.
+DEFAULT_RATE_LIMIT_LLM_GLOBAL = 120
 DEFAULT_RATE_LIMIT_TTS_PER_IP = 20
-DEFAULT_RATE_LIMIT_TTS_GLOBAL = 100
+DEFAULT_RATE_LIMIT_TTS_GLOBAL = 60
 DEFAULT_RATE_LIMIT_PARAGRAPH_PER_IP = 120
+DEFAULT_RATE_LIMIT_PARAGRAPH_GLOBAL = 600
+DEFAULT_RATE_LIMIT_STATE_PER_IP = 120
+DEFAULT_RATE_LIMIT_STATE_GLOBAL = 600
+DEFAULT_RATE_LIMIT_RESET_PER_IP = 30
+DEFAULT_RATE_LIMIT_RESET_GLOBAL = 150
+DEFAULT_RATE_LIMIT_NEW_SESSION_PER_IP = 5
 STT_SAMPLE_RATE = 16000
 STT_ENCODING = "linear16"
 STT_LANGUAGE_CODE = "auto"
@@ -96,6 +127,7 @@ ALLOWED_INTENTS: tuple[IntentName, ...] = (
     "change_language",
     "who_is",
     "fix_name",
+    "define_word",
     "pause",
     "resume",
     "close",
@@ -146,6 +178,11 @@ INTENT_CRITERIA: dict[IntentName, str] = {
         "(e.g. 'It is Raavi, not Ravi', 'Ravi nahi Raavi hai', 'Tyacha naav Suresh ahe, Ramesh nahi'). "
         "NEVER select this for dialogue where a character lies about or states their own name."
     ),
+    "define_word": (
+        "The READER themselves asks what a word or phrase means "
+        "(e.g. 'What does lantern mean?', 'Lantern ka matlab kya hai?', 'What is the meaning of dhundh?', "
+        "'Ya shabdacha arth kay?'). NEVER select this for dialogue inside quotation marks."
+    ),
     "pause": (
         "The READER themselves asks to pause reading/listening briefly "
         "(e.g. 'Ek minute', 'Hold on, pause', 'Thamba ek minute', 'Pause reading'). "
@@ -177,11 +214,18 @@ class BackendSettings:
     cors_origins: list[str]
     sleep_timeout_seconds: int
     env_file_exists: bool
+    env: str = "development"
     rate_limit_llm_per_ip: int = DEFAULT_RATE_LIMIT_LLM_PER_IP
     rate_limit_llm_global: int = DEFAULT_RATE_LIMIT_LLM_GLOBAL
     rate_limit_tts_per_ip: int = DEFAULT_RATE_LIMIT_TTS_PER_IP
     rate_limit_tts_global: int = DEFAULT_RATE_LIMIT_TTS_GLOBAL
     rate_limit_paragraph_per_ip: int = DEFAULT_RATE_LIMIT_PARAGRAPH_PER_IP
+    rate_limit_paragraph_global: int = DEFAULT_RATE_LIMIT_PARAGRAPH_GLOBAL
+    rate_limit_state_per_ip: int = DEFAULT_RATE_LIMIT_STATE_PER_IP
+    rate_limit_state_global: int = DEFAULT_RATE_LIMIT_STATE_GLOBAL
+    rate_limit_reset_per_ip: int = DEFAULT_RATE_LIMIT_RESET_PER_IP
+    rate_limit_reset_global: int = DEFAULT_RATE_LIMIT_RESET_GLOBAL
+    rate_limit_new_session_per_ip: int = DEFAULT_RATE_LIMIT_NEW_SESSION_PER_IP
 
     @property
     def has_api_key(self) -> bool:
@@ -225,8 +269,9 @@ def _parse_positive_int(raw: str | None, default: int) -> int:
     return value if value > 0 else default
 
 
+@lru_cache(maxsize=1)
 def load_settings() -> BackendSettings:
-    """Load environment configuration without logging or exposing secrets."""
+    """Load environment configuration once per process (no per-request .env disk I/O)."""
     env_exists = ENV_FILE.is_file()
     if env_exists:
         load_dotenv(ENV_FILE, override=False)
@@ -238,6 +283,7 @@ def load_settings() -> BackendSettings:
     stt_model = configured_model or SARVAM_STT_MODEL
     prism_model = os.getenv("SARVAM_PRISM_MODEL", SARVAM_PRISM_MODEL).strip() or SARVAM_PRISM_MODEL
     llm_model = os.getenv("SARVAM_LLM_MODEL", SARVAM_LLM_MODEL).strip() or SARVAM_LLM_MODEL
+    env_name = os.getenv("ENV", "").strip().lower() or "development"
 
     return BackendSettings(
         sarvam_api_key=api_key,
@@ -254,6 +300,7 @@ def load_settings() -> BackendSettings:
             DEFAULT_SLEEP_TIMEOUT_SECONDS,
         ),
         env_file_exists=env_exists,
+        env=env_name,
         rate_limit_llm_per_ip=_parse_positive_int(
             os.getenv("RATE_LIMIT_LLM_PER_IP"),
             DEFAULT_RATE_LIMIT_LLM_PER_IP,
@@ -274,7 +321,80 @@ def load_settings() -> BackendSettings:
             os.getenv("RATE_LIMIT_PARAGRAPH_PER_IP"),
             DEFAULT_RATE_LIMIT_PARAGRAPH_PER_IP,
         ),
+        rate_limit_paragraph_global=_parse_positive_int(
+            os.getenv("RATE_LIMIT_PARAGRAPH_GLOBAL"),
+            DEFAULT_RATE_LIMIT_PARAGRAPH_GLOBAL,
+        ),
+        rate_limit_state_per_ip=_parse_positive_int(
+            os.getenv("RATE_LIMIT_STATE_PER_IP"),
+            DEFAULT_RATE_LIMIT_STATE_PER_IP,
+        ),
+        rate_limit_state_global=_parse_positive_int(
+            os.getenv("RATE_LIMIT_STATE_GLOBAL"),
+            DEFAULT_RATE_LIMIT_STATE_GLOBAL,
+        ),
+        rate_limit_reset_per_ip=_parse_positive_int(
+            os.getenv("RATE_LIMIT_RESET_PER_IP"),
+            DEFAULT_RATE_LIMIT_RESET_PER_IP,
+        ),
+        rate_limit_reset_global=_parse_positive_int(
+            os.getenv("RATE_LIMIT_RESET_GLOBAL"),
+            DEFAULT_RATE_LIMIT_RESET_GLOBAL,
+        ),
+        rate_limit_new_session_per_ip=_parse_positive_int(
+            os.getenv("RATE_LIMIT_NEW_SESSION_PER_IP"),
+            DEFAULT_RATE_LIMIT_NEW_SESSION_PER_IP,
+        ),
     )
+
+
+def clear_settings_cache() -> None:
+    """Clear the cached settings; call after patching env vars in tests."""
+    load_settings.cache_clear()
+
+
+DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
+DEFAULT_HTTP_MAX_CONNECTIONS = 100
+DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS = 20
+
+
+def create_shared_http_client() -> httpx.AsyncClient:
+    """Build the pooled AsyncClient owned by FastAPI's lifespan."""
+    limits = httpx.Limits(
+        max_connections=DEFAULT_HTTP_MAX_CONNECTIONS,
+        max_keepalive_connections=DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+    )
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(DEFAULT_HTTP_TIMEOUT_SECONDS),
+        limits=limits,
+    )
+
+
+@asynccontextmanager
+async def _http_client_scope(client: httpx.AsyncClient | None, timeout: float):
+    """Reuse the shared pooled client, or create a short-lived one for CLI scripts.
+
+    Yields (client, per_request_timeout); per_request_timeout is None for the
+    standalone client because its timeout is already configured at construction.
+    """
+    if client is not None:
+        yield client, timeout
+        return
+    async with httpx.AsyncClient(timeout=timeout) as standalone:
+        yield standalone, None
+
+
+async def _post_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float | None,
+) -> httpx.Response:
+    if timeout is None:
+        return await client.post(url, headers=headers, json=payload)
+    return await client.post(url, headers=headers, json=payload, timeout=timeout)
 
 
 def build_saaras_ws_url(
@@ -404,9 +524,10 @@ class SaarasRealtimeProxy:
         self._generation = 0
         self._closed = False
         self._lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
 
-    async def connect(self) -> bool:
-        """Open (or reopen) the upstream Sarvam WebSocket connection."""
+    async def _connect_unlocked(self) -> bool:
+        """Open (or reopen) the upstream Sarvam WebSocket; caller must hold _connect_lock."""
         async with self._lock:
             if self._closed:
                 return False
@@ -416,10 +537,11 @@ class SaarasRealtimeProxy:
             previous_task = self._reader_task
             self._ws = None
             self._reader_task = None
+            keyterms_snapshot = list(self._keyterms)
 
         await self._close_socket(previous_ws, previous_task)
 
-        url = build_saaras_ws_url(self._keyterms, model=self._model)
+        url = build_saaras_ws_url(keyterms_snapshot, model=self._model)
         headers = {"api-subscription-key": self._api_key}
         try:
             upstream = await ws_connect(
@@ -460,30 +582,60 @@ class SaarasRealtimeProxy:
             )
             return False
 
+        should_close_new = False
         async with self._lock:
             if self._closed or generation != self._generation:
-                await self._close_socket(upstream, None)
-                return False
-            self._ws = upstream
-            self._reader_task = asyncio.create_task(
-                self._read_upstream(upstream, generation),
-                name=f"saaras-reader-{generation}",
-            )
+                should_close_new = True
+            else:
+                self._ws = upstream
+                self._reader_task = asyncio.create_task(
+                    self._read_upstream(upstream, generation),
+                    name=f"saaras-reader-{generation}",
+                )
+        if should_close_new:
+            await self._close_socket(upstream, None)
+            return False
         return True
 
+    async def connect(self) -> bool:
+        """Open (or reopen) the upstream Sarvam WebSocket connection."""
+        async with self._connect_lock:
+            return await self._connect_unlocked()
+
     async def update_keyterms(self, keyterms: Iterable[str]) -> bool:
-        """Cleanly reconnect upstream with updated keyterms without dropping client WS."""
+        """Update keyterms live via `config.update` without tearing down the upstream socket.
+
+        Falls back to a reconnect only when no upstream socket is open (e.g. after an
+        unexpected drop). Never emits a `reconnecting` status for a normal keyterm update.
+        """
         sanitized = sanitize_keyterms(keyterms)
-        if sanitized == self._keyterms and self._ws is not None:
-            return True
-        self._keyterms = sanitized
-        await self._emit_event(
-            StatusEvent(
-                status="reconnecting",
-                message="Updating recognition keyterms.",
-            )
-        )
-        return await self.connect()
+        async with self._connect_lock:
+            async with self._lock:
+                if self._closed:
+                    return False
+                if sanitized == self._keyterms and self._ws is not None:
+                    return True
+                self._keyterms = sanitized
+                ws = self._ws
+
+            if ws is not None:
+                payload = json.dumps(
+                    {
+                        "event": "config.update",
+                        "keyterms": json.dumps(
+                            sanitized, ensure_ascii=False, separators=(",", ":")
+                        ),
+                    },
+                    separators=(",", ":"),
+                )
+                try:
+                    await ws.send(payload)
+                    return True
+                except (WebSocketException, OSError):
+                    # Socket died mid-update; fall through to a clean reconnect.
+                    pass
+
+            return await self._connect_unlocked()
 
     async def send_audio(self, pcm_bytes: bytes) -> None:
         """Encode raw linear16 PCM in memory and forward as audio_input frames."""
@@ -534,10 +686,14 @@ class SaarasRealtimeProxy:
             except (WebSocketException, OSError):
                 pass
         if task is not None and task is not asyncio.current_task():
-            task.cancel()
+            if not task.done():
+                task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001, S110 - reader task errors are surfaced via events
+                # Reader task failures are reported through emit_event; nothing to re-raise here.
                 pass
 
     async def _read_upstream(self, ws: ClientConnection, generation: int) -> None:
@@ -669,11 +825,14 @@ async def check_bulbul_tts_endpoint(
 ) -> str:
     """Verify bulbul:v4-flash POST /text-to-speech in memory (uses od-IN for Odia)."""
     sample_text = "ନମସ୍କାର" if language_code == ODIA_LANGUAGE_CODE else "नमस्ते"
+    speaker = BULBUL_SPEAKERS_BY_LANGUAGE.get(
+        language_code, SARVAM_TTS_DEFAULT_SPEAKER
+    )
     payload = {
         "text": sample_text,
         "language_code": language_code,
         "model": SARVAM_TTS_MODEL,
-        "speaker": SARVAM_TTS_DEFAULT_SPEAKER,
+        "speaker": speaker,
         "pace": 0.95,
     }
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -687,7 +846,7 @@ async def check_bulbul_tts_endpoint(
     audios = data.get("audios") or []
     if not audios:
         raise RuntimeError("Missing audio payload in bulbul:v4-flash response")
-    return f"HTTP {response.status_code}, lang={language_code}, clips={len(audios)}"
+    return f"HTTP {response.status_code}, lang={language_code}, speaker={speaker}, clips={len(audios)}"
 
 
 # ---------------- Phase 2: Sarvam Prism Intent Router ----------------
@@ -817,7 +976,10 @@ def parse_prism_intent_response(
         )
     raw_intent: IntentName = raw_choice  # type: ignore[assignment]
 
-    if raw_intent != "story" and confidence < threshold:
+    # Per-intent threshold: `close` uses a stricter guard (0.85) while others use the
+    # configured baseline. `threshold` acts as the default for intents without an override.
+    effective_threshold = INTENT_THRESHOLDS.get(raw_intent, threshold)
+    if raw_intent != "story" and confidence < effective_threshold:
         final_intent: IntentName = "story"
         used_fallback = True
     else:
@@ -850,7 +1012,7 @@ def parse_prism_intent_response(
         intent=final_intent,
         raw_intent=raw_intent,
         confidence=confidence,
-        threshold=threshold,
+        threshold=effective_threshold,
         used_fallback=used_fallback,
         probabilities=probs,
         target_language=target_lang,
@@ -873,6 +1035,7 @@ async def classify_intent(
     threshold: float = DEFAULT_INTENT_CONFIDENCE_THRESHOLD,
     model: str = SARVAM_PRISM_MODEL,
     timeout: float = 15.0,
+    client: httpx.AsyncClient | None = None,
 ) -> IntentResponse:
     """Classify one finalized utterance via sarvam-prism POST /v2/systemone."""
     payload = build_prism_intent_payload(
@@ -884,11 +1047,13 @@ async def classify_intent(
         model=model,
     )
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
+        async with _http_client_scope(client, timeout) as (http_client, request_timeout):
+            response = await _post_json(
+                http_client,
                 SARVAM_PRISM_URL,
                 headers=_auth_headers(api_key),
-                json=payload,
+                payload=payload,
+                timeout=request_timeout,
             )
     except httpx.HTTPError as exc:
         raise SarvamApiError(
@@ -947,6 +1112,7 @@ async def call_sarvam_105b_json(
     model: str = SARVAM_LLM_MODEL,
     temperature: float = 0.1,
     timeout: float = 45.0,
+    client: httpx.AsyncClient | None = None,
 ) -> TModel:
     """Call sarvam-105b with strict JSON schema output, retrying once on error or bad JSON."""
     messages: list[dict[str, str]] = [
@@ -962,6 +1128,8 @@ async def call_sarvam_105b_json(
             "messages": messages,
             "temperature": temperature,
             "max_tokens": 1800,
+            # Disable thinking mode so reasoning tokens do not consume max_tokens and truncate JSON.
+            "reasoning_effort": None,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
@@ -972,11 +1140,13 @@ async def call_sarvam_105b_json(
             },
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.post(
+            async with _http_client_scope(client, timeout) as (http_client, request_timeout):
+                response = await _post_json(
+                    http_client,
                     SARVAM_CHAT_URL,
                     headers=_auth_headers(api_key),
-                    json=payload,
+                    payload=payload,
+                    timeout=request_timeout,
                 )
         except httpx.HTTPError as exc:
             last_code = "llm_unreachable"
@@ -1004,7 +1174,7 @@ async def call_sarvam_105b_json(
             body = response.json()
             raw_content = body["choices"][0]["message"]["content"]
             if not isinstance(raw_content, str):
-                raise ValueError("Assistant content was not a string")
+                raise TypeError("Assistant content was not a string")
             parsed_json = json.loads(_strip_json_fences(raw_content))
             return response_model.model_validate(parsed_json)
         except (ValueError, KeyError, IndexError, TypeError, ValidationError) as exc:
@@ -1092,13 +1262,14 @@ async def synthesize_speech(
     language_code: ExplanationLanguage,
     pace: float = 0.95,
     timeout: float = 30.0,
+    client: httpx.AsyncClient | None = None,
 ) -> bytes:
     """Synthesize spoken audio via bulbul:v4-flash strictly in memory (zero disk writes)."""
     speaker = BULBUL_SPEAKERS_BY_LANGUAGE.get(language_code, SARVAM_TTS_DEFAULT_SPEAKER)
     chunks = _split_tts_chunks(text)
     wav_clips: list[bytes] = []
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client_scope(client, timeout) as (http_client, request_timeout):
         for chunk in chunks:
             payload = {
                 "text": chunk,
@@ -1109,10 +1280,12 @@ async def synthesize_speech(
                 "output_audio_codec": "wav",
             }
             try:
-                response = await client.post(
+                response = await _post_json(
+                    http_client,
                     SARVAM_TTS_URL,
                     headers=_auth_headers(api_key),
-                    json=payload,
+                    payload=payload,
+                    timeout=request_timeout,
                 )
             except httpx.HTTPError as exc:
                 raise SarvamApiError(
@@ -1148,6 +1321,133 @@ async def synthesize_speech(
     return _concat_wav_in_memory(wav_clips)
 
 
+def apply_pronunciation_hints(text: str, hints: dict[str, str] | None) -> str:
+    """Replace corrected display names with native-script phonetic hints for accurate TTS."""
+    if not hints:
+        return text
+    updated = text
+    # Longest display name first to avoid partial-prefix collisions.
+    for display in sorted(hints, key=len, reverse=True):
+        hint = (hints.get(display) or "").strip()
+        if not display or not hint:
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(display)}(?!\w)", re.IGNORECASE)
+        updated = pattern.sub(lambda _m, replacement=hint: replacement, updated)
+    return updated
+
+
+async def synthesize_speech_stream(
+    *,
+    api_key: str,
+    text: str,
+    language_code: ExplanationLanguage,
+    pace: float = 0.95,
+    timeout: float = 30.0,
+    client: httpx.AsyncClient | None = None,
+    pronunciation_hints: dict[str, str] | None = None,
+):
+    """Yield raw audio chunks from bulbul:v4-flash `POST /text-to-speech/stream`.
+
+    Streams MP3 chunks as they are generated so playback starts on the first chunk.
+    Never writes audio to disk. Caller must consume the async iterator.
+    """
+    speaker = BULBUL_SPEAKERS_BY_LANGUAGE.get(language_code, SARVAM_TTS_DEFAULT_SPEAKER)
+    spoken_text = apply_pronunciation_hints(text, pronunciation_hints)
+    payload = {
+        "text": spoken_text,
+        "language_code": language_code,
+        "model": SARVAM_TTS_MODEL,
+        "speaker": speaker,
+        "pace": pace,
+        "enable_preprocessing": True,
+        "output_audio_codec": "mp3",
+    }
+    async with _http_client_scope(client, timeout) as (http_client, request_timeout):
+        request_kwargs: dict[str, Any] = {
+            "headers": _auth_headers(api_key),
+            "json": payload,
+        }
+        if request_timeout is not None:
+            request_kwargs["timeout"] = request_timeout
+        try:
+            async with http_client.stream(
+                "POST", SARVAM_TTS_STREAM_URL, **request_kwargs
+            ) as response:
+                if response.status_code in (401, 403):
+                    raise SarvamApiError(
+                        "invalid_api_key",
+                        "Sarvam Bulbul rejected the API key.",
+                        status_code=401,
+                    )
+                if response.status_code >= 400:
+                    raise SarvamApiError(
+                        "tts_http_error",
+                        f"Sarvam Bulbul returned HTTP {response.status_code}.",
+                        status_code=502,
+                    )
+                async for chunk in response.aiter_bytes():
+                    if chunk:
+                        yield chunk
+        except httpx.HTTPError as exc:
+            raise SarvamApiError(
+                "tts_unreachable",
+                f"Failed to reach Sarvam Bulbul TTS ({type(exc).__name__}).",
+            ) from exc
+
+
+async def translate_text(
+    *,
+    api_key: str,
+    text: str,
+    source_language_code: str,
+    target_language_code: str,
+    model: str = SARVAM_TRANSLATE_MODEL,
+    timeout: float = 15.0,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Translate short text via Sarvam Translate (`mayura:v1` / `sarvam-translate:v1`)."""
+    payload = {
+        "input": text,
+        "source_language_code": source_language_code,
+        "target_language_code": target_language_code,
+        "model": model,
+    }
+    try:
+        async with _http_client_scope(client, timeout) as (http_client, request_timeout):
+            response = await _post_json(
+                http_client,
+                SARVAM_TRANSLATE_URL,
+                headers=_auth_headers(api_key),
+                payload=payload,
+                timeout=request_timeout,
+            )
+    except httpx.HTTPError as exc:
+        raise SarvamApiError(
+            "translate_unreachable",
+            f"Failed to reach Sarvam Translate ({type(exc).__name__}).",
+        ) from exc
+
+    if response.status_code in (401, 403):
+        raise SarvamApiError("invalid_api_key", "Sarvam Translate rejected the API key.", status_code=401)
+    if response.status_code >= 400:
+        raise SarvamApiError(
+            "translate_http_error",
+            f"Sarvam Translate returned HTTP {response.status_code}.",
+            status_code=502,
+        )
+    try:
+        data = response.json()
+        translated = data.get("translated_text")
+        if not isinstance(translated, str) or not translated.strip():
+            raise ValueError("Missing translated_text")
+        return translated.strip()
+    except (ValueError, TypeError) as exc:
+        raise SarvamApiError(
+            "invalid_translate_response",
+            "Sarvam Translate returned an invalid payload.",
+        ) from exc
+
+
 # ---------------- Phase 4: Close-Book Confirmation via Prism ----------------
 
 
@@ -1159,6 +1459,7 @@ async def classify_close_confirmation(
     threshold: float = DEFAULT_INTENT_CONFIDENCE_THRESHOLD,
     model: str = SARVAM_PRISM_MODEL,
     timeout: float = 15.0,
+    client: httpx.AsyncClient | None = None,
 ) -> ConfirmCloseResponse:
     """Ask sarvam-prism whether the reader confirmed or declined closing the book."""
     payload = {
@@ -1186,11 +1487,13 @@ async def classify_close_confirmation(
         },
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
+        async with _http_client_scope(client, timeout) as (http_client, request_timeout):
+            response = await _post_json(
+                http_client,
                 SARVAM_PRISM_URL,
                 headers=_auth_headers(api_key),
-                json=payload,
+                payload=payload,
+                timeout=request_timeout,
             )
     except httpx.HTTPError as exc:
         raise SarvamApiError(

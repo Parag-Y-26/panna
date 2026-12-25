@@ -12,6 +12,7 @@ export type IntentName =
   | 'change_language'
   | 'who_is'
   | 'fix_name'
+  | 'define_word'
   | 'pause'
   | 'resume'
   | 'close';
@@ -162,6 +163,16 @@ export interface StoryFixNameResponse {
   locked_name_overrides: Record<string, string>;
   keyterms: string[];
   pushed_to_stt: boolean;
+  pronunciation_hint?: string | null;
+}
+
+export interface DefineWordResponse {
+  session_id: string;
+  word: string;
+  meaning: string;
+  explanation_language: ExplanationLanguage;
+  translated_meaning?: string | null;
+  recovered_from_error?: boolean;
 }
 
 export interface ConfirmCloseResponse {
@@ -185,5 +196,7 @@ export interface RecallFeedbackResponse {
   question_index: number;
   feedback: string;
   is_last: boolean;
+  correct?: boolean;
+  evidence_sentence_index?: number | null;
   recovered_from_error?: boolean;
 }

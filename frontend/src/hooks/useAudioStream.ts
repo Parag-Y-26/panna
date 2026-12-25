@@ -9,6 +9,10 @@ const MAX_KEYTERMS = 50;
 const MAX_KEYTERM_LENGTH = 64;
 const LOCAL_SPEECH_RMS_THRESHOLD = 0.025;
 const PING_INTERVAL_MS = 25_000;
+const MAX_WS_BUFFERED_BYTES = 65_536;
+
+// Track AudioContexts that already registered /pcm-processor.js so waking never re-registers it.
+const loadedWorkletContexts = new WeakSet<AudioContext>();
 
 interface WorkletPcmMessage {
   pcm: ArrayBuffer;
@@ -26,6 +30,7 @@ export interface UseAudioStreamOptions {
   onSleep: () => void;
   onMicError: (reason: 'denied' | 'missing' | 'unsupported' | 'unknown') => void;
   onSocketDrop: (attempt: number, delayMs: number) => void;
+  onSocketTerminalClose?: (code: number, reason: string) => void;
 }
 
 export interface UseAudioStreamResult {
@@ -40,20 +45,23 @@ export interface UseAudioStreamResult {
   stop: () => void;
   setMuted: (muted: boolean) => void;
   playWavAudio: (wavBytes: ArrayBuffer) => Promise<boolean>;
+  playStreamAudio: (stream: ReadableStream<Uint8Array>) => Promise<boolean>;
   stopPlayback: () => void;
   updateKeyterms: (terms: string[]) => void;
+  syncLocalKeyterms: (terms: string[]) => void;
 }
 
-function sanitizeKeyterms(rawTerms: string[]): string[] {
+export function sanitizeKeyterms(rawTerms: string[]): string[] {
   const seen = new Set<string>();
   const cleaned: string[] = [];
 
   for (const term of rawTerms) {
     const trimmed = term.trim().slice(0, MAX_KEYTERM_LENGTH);
-    if (!trimmed || seen.has(trimmed)) {
+    const dedupeKey = trimmed.toLowerCase();
+    if (!trimmed || seen.has(dedupeKey)) {
       continue;
     }
-    seen.add(trimmed);
+    seen.add(dedupeKey);
     cleaned.push(trimmed);
     if (cleaned.length >= MAX_KEYTERMS) {
       break;
@@ -129,7 +137,7 @@ function isWorkletPcmMessage(data: unknown): data is WorkletPcmMessage {
   );
 }
 
-class PcmDownsampler {
+export class PcmDownsampler {
   private readonly ratio: number;
   private readonly chunk = new Int16Array(CHUNK_SAMPLE_COUNT);
   private chunkIndex = 0;
@@ -231,6 +239,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   const wsRef = useRef<WebSocket | null>(null);
   const wsInitSentRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const playbackTokenRef = useRef(0);
   const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const playbackResolveRef = useRef<((completed: boolean) => void) | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -322,6 +331,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   }, []);
 
   const stopPlayback = useCallback(() => {
+    playbackTokenRef.current += 1;
     const source = playbackSourceRef.current;
     playbackSourceRef.current = null;
     if (source) {
@@ -359,6 +369,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   const playWavAudio = useCallback(
     async (wavBytes: ArrayBuffer): Promise<boolean> => {
       stopPlayback();
+      const token = ++playbackTokenRef.current;
       const AudioCtxCtor = getAudioContextConstructor();
       if (!AudioCtxCtor) {
         return false;
@@ -371,6 +382,9 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
       if (ctx.state === 'suspended') {
         await ctx.resume().catch(() => undefined);
       }
+      if (!mountedRef.current || playbackTokenRef.current !== token) {
+        return false;
+      }
 
       // Copy into a fresh buffer so callers never share detached ArrayBuffers.
       const copy = wavBytes.slice(0);
@@ -381,7 +395,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
         return false;
       }
 
-      if (!mountedRef.current) {
+      if (!mountedRef.current || playbackTokenRef.current !== token) {
         return false;
       }
 
@@ -422,6 +436,148 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     [stopPlayback]
   );
 
+  /**
+   * Play a streaming MP3 response so audio starts on the first chunk.
+   * Uses MediaSource + <audio> when available; otherwise buffers and decodes.
+   */
+  const playStreamAudio = useCallback(
+    async (stream: ReadableStream<Uint8Array>): Promise<boolean> => {
+      stopPlayback();
+      const token = ++playbackTokenRef.current;
+
+      const canStream =
+        typeof window !== 'undefined' &&
+        typeof window.MediaSource !== 'undefined' &&
+        typeof window.Audio !== 'undefined' &&
+        typeof window.MediaSource.isTypeSupported === 'function' &&
+        window.MediaSource.isTypeSupported('audio/mpeg');
+
+      if (canStream) {
+        const mediaSource = new window.MediaSource();
+        const objectUrl = URL.createObjectURL(mediaSource);
+        const audioEl = new window.Audio();
+        audioEl.src = objectUrl;
+        audioEl.preload = 'auto';
+
+        return new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (completed: boolean) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            audioEl.onended = null;
+            audioEl.onerror = null;
+            URL.revokeObjectURL(objectUrl);
+            if (playbackSourceRef.current === null) {
+              // nothing else to clean
+            }
+            const resolver = playbackResolveRef.current;
+            playbackResolveRef.current = null;
+            if (resolver) {
+              resolver(completed);
+            }
+            resolve(completed);
+          };
+
+          playbackResolveRef.current = finish;
+          playbackSourceRef.current = null;
+
+          audioEl.onended = () => finish(true);
+          audioEl.onerror = () => finish(false);
+
+          mediaSource.addEventListener('sourceopen', () => {
+            const sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
+            const reader = stream.getReader();
+            let started = false;
+
+            const pump = async () => {
+              try {
+                while (true) {
+                  if (playbackTokenRef.current !== token) {
+                    await reader.cancel().catch(() => undefined);
+                    finish(false);
+                    return;
+                  }
+                  const { done, value } = await reader.read();
+                  if (done) {
+                    if (mediaSource.readyState === 'open') {
+                      try {
+                        mediaSource.endOfStream();
+                      } catch {
+                        // Ignore.
+                      }
+                    }
+                    return;
+                  }
+                  if (!value || value.byteLength === 0) {
+                    continue;
+                  }
+                  await new Promise<void>((res) => {
+                    const onUpdate = () => {
+                      sourceBuffer.removeEventListener('updateend', onUpdate);
+                      res();
+                    };
+                    sourceBuffer.addEventListener('updateend', onUpdate);
+                    try {
+                      sourceBuffer.appendBuffer(value as BufferSource);
+                    } catch {
+                      sourceBuffer.removeEventListener('updateend', onUpdate);
+                      res();
+                    }
+                  });
+                  if (!started) {
+                    started = true;
+                    void audioEl.play().catch(() => undefined);
+                  }
+                }
+              } catch {
+                finish(false);
+              }
+            };
+            void pump();
+          });
+
+          // If the stream never opens, fail gracefully.
+          window.setTimeout(() => {
+            if (!settled && playbackTokenRef.current !== token) {
+              finish(false);
+            }
+          }, 0);
+        });
+      }
+
+      // Fallback: buffer the whole stream and decode as one clip.
+      const chunks: Uint8Array[] = [];
+      const reader = stream.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+          }
+        }
+      } catch {
+        return false;
+      }
+      if (playbackTokenRef.current !== token) {
+        return false;
+      }
+      const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      return playWavAudio(merged.buffer);
+    },
+    [playWavAudio, stopPlayback]
+  );
+
   const sendPcmChunk = useCallback(
     (buffer: ArrayBuffer, rms: number) => {
       // Half-duplex gate: strictly drop outgoing mic PCM while Panna is speaking or before init.
@@ -433,6 +589,9 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
       }
       const socket = wsRef.current;
       if (socket && socket.readyState === WebSocket.OPEN) {
+        if (socket.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+          return;
+        }
         socket.send(buffer);
       }
     },
@@ -560,7 +719,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
       // onclose handles backoff cleanly without double-reporting.
     };
 
-    socket.onclose = () => {
+    socket.onclose = (closeEvent: CloseEvent) => {
       if (wsRef.current === socket) {
         wsRef.current = null;
         wsInitSentRef.current = false;
@@ -570,6 +729,28 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
         pingTimerRef.current = null;
       }
       if (!activeRef.current || sleepingRef.current || fatalErrorRef.current) {
+        return;
+      }
+
+      const reason = closeEvent.reason || '';
+      const isTerminalClose =
+        closeEvent.code === 1008 ||
+        (closeEvent.code === 1000 &&
+          (reason === 'session_timeout' || reason === 'client_closed'));
+      if (isTerminalClose) {
+        fatalErrorRef.current = true;
+        sleepingRef.current = true;
+        activeRef.current = false;
+        clearTimers();
+        teardownAudioNodes();
+        if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+          void audioCtxRef.current.suspend().catch(() => undefined);
+        }
+        if (mountedRef.current) {
+          setIsStreaming(false);
+          setIsSleeping(true);
+        }
+        callbacksRef.current.onSocketTerminalClose?.(closeEvent.code, reason);
         return;
       }
 
@@ -583,7 +764,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
         connectSocket();
       }, delayMs);
     };
-  }, [closeSocket, recordSpeechActivity, sendControlMessage, sessionId]);
+  }, [clearTimers, closeSocket, recordSpeechActivity, sendControlMessage, sessionId, teardownAudioNodes]);
 
   const startSilenceWatchdog = useCallback(() => {
     if (silenceTimerRef.current !== null) {
@@ -615,7 +796,10 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
 
       if (typeof audioCtx.audioWorklet !== 'undefined') {
         try {
-          await audioCtx.audioWorklet.addModule('/pcm-processor.js');
+          if (!loadedWorkletContexts.has(audioCtx)) {
+            await audioCtx.audioWorklet.addModule('/pcm-processor.js');
+            loadedWorkletContexts.add(audioCtx);
+          }
           if (!mountedRef.current || !activeRef.current) {
             return;
           }
@@ -746,6 +930,10 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     await openAudioAndSocket();
   }, [clearTimers, closeSocket, openAudioAndSocket, teardownAudioNodes]);
 
+  const syncLocalKeyterms = useCallback((terms: string[]) => {
+    keytermsRef.current = sanitizeKeyterms(terms);
+  }, []);
+
   const updateKeyterms = useCallback(
     (terms: string[]) => {
       const cleaned = sanitizeKeyterms(terms);
@@ -775,7 +963,9 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     stop,
     setMuted,
     playWavAudio,
+    playStreamAudio,
     stopPlayback,
     updateKeyterms,
+    syncLocalKeyterms,
   };
 }

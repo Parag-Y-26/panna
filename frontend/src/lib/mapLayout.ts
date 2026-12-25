@@ -74,6 +74,10 @@ function makeRng(seed: string): () => number {
 function estimateTextWidth(text: string, fontSize: number): number {
   let units = 0;
   for (const ch of text) {
+    if (/\p{Mn}/u.test(ch)) {
+      // Non-spacing combining marks (Indic matras, nukta, virama/halant) add no advance width.
+      continue;
+    }
     if (ch === ' ') {
       units += 0.3;
     } else if (/[\u0900-\u0D7F]/.test(ch)) {

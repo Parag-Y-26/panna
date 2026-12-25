@@ -24,17 +24,21 @@ services:
       # Set explicitly (comma-separated https origins) only if hosting the frontend on a separate domain.
       # - key: CORS_ORIGINS
       #   value: https://your-frontend.example.com
-      # Set FORWARDED_ALLOW_IPS to Render's trusted proxy CIDR/IP (never '*' on untrusted networks).
-      # Local Docker defaults to 127.0.0.1 inside the Dockerfile CMD.
+      # Trust Render's internal reverse-proxy private CIDR ranges so per-user IPs resolve accurately.
+      # Local Docker still defaults to 127.0.0.1 inside the Dockerfile CMD.
       - key: FORWARDED_ALLOW_IPS
-        sync: false
+        value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1"
       - key: RATE_LIMIT_LLM_PER_IP
         value: "60"
       - key: RATE_LIMIT_LLM_GLOBAL
-        value: "300"
+        value: "120"
       - key: RATE_LIMIT_TTS_PER_IP
         value: "20"
       - key: RATE_LIMIT_TTS_GLOBAL
-        value: "100"
+        value: "60"
       - key: RATE_LIMIT_PARAGRAPH_PER_IP
         value: "120"
+      - key: RATE_LIMIT_PARAGRAPH_GLOBAL
+        value: "600"
+      - key: RATE_LIMIT_NEW_SESSION_PER_IP
+        value: "5"

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useRef } from 'react';
 import type {
   AppStateName,
   ConfirmCloseResponse,
+  DefineWordResponse,
   DotState,
   ExplanationLanguage,
   IntentRequest,
@@ -17,9 +18,19 @@ import type {
   StoryWhoIsResponse,
   TranscriptLine,
 } from '../types/panna';
+import {
+  loadChapterState,
+  saveChapterState,
+} from '../lib/chapterStorage';
 import { useAudioStream } from './useAudioStream';
 
 const FADE_REMOVE_DELAY_MS = 460;
+
+function debugLog(...args: unknown[]): void {
+  if (import.meta.env.DEV) {
+    console.debug(...args);
+  }
+}
 
 const CLOSE_CONFIRM_PROMPTS: Record<ExplanationLanguage, string> = {
   'hi-IN': 'क्या आज के लिए किताब बंद कर दें?',
@@ -34,6 +45,100 @@ const CLOSE_CONFIRM_PROMPTS: Record<ExplanationLanguage, string> = {
   'te-IN': 'ఈరోజుకు పుస్తకం మూసేద్దామా?',
   'en-IN': 'Should I close the book for today?',
 };
+
+const RECALL_START_FALLBACK_MESSAGES: Record<ExplanationLanguage, string> = {
+  'hi-IN': 'अभी सवाल तैयार नहीं हो पाए — चलिए पढ़ना जारी रखते हैं।',
+  'bn-IN': 'এখন প্রশ্ন তৈরি করা গেল না — চলো পড়া চালিয়ে যাই।',
+  'gu-IN': 'હમણાં પ્રશ્નો તૈયાર ન થઈ શક્યા — ચાલો વાંચવાનું ચાલુ રાખીએ.',
+  'kn-IN': 'ಈಗ ಪ್ರಶ್ನೆಗಳನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಆಗಲಿಲ್ಲ — ಓದುವುದನ್ನು ಮುಂದುವರಿಸೋಣ.',
+  'ml-IN': 'ഇപ്പോൾ ചോദ്യങ്ങൾ തയ്യാറാക്കാനായില്ല — വായന തുടരാം.',
+  'mr-IN': 'आता प्रश्न तयार होऊ शकले नाहीत — चला वाचन सुरू ठेवूया.',
+  'od-IN': 'ଏବେ ପ୍ରଶ୍ନ ପ୍ରସ୍ତୁତ ହୋଇପାରିଲା ନାହିଁ — ଚାଲନ୍ତୁ ପଢ଼ିବା ଜାରି ରଖିବା।',
+  'pa-IN': 'ਹੁਣ ਸਵਾਲ ਤਿਆਰ ਨਹੀਂ ਹੋ ਸਕੇ — ਚੱਲੋ ਪੜ੍ਹਨਾ ਜਾਰੀ ਰੱਖੀਏ।',
+  'ta-IN': 'இப்போது கேள்விகள் தயாராகவில்லை — தொடர்ந்து படிக்கலாம்.',
+  'te-IN': 'ఇప్పుడు ప్రశ్నలు సిద్ధం కాలేదు — చదవడం కొనసాగిద్దాం.',
+  'en-IN': 'Could not prepare recall questions right now — back to reading.',
+};
+
+// Mirrors backend/story_engine.py RECALL_FALLBACK_FEEDBACK across all 11 languages (Odia=od-IN).
+const RECALL_FALLBACK_FEEDBACK: Record<ExplanationLanguage, string> = {
+  'hi-IN': 'बढ़िया कोशिश, चलिए आगे बढ़ते हैं।',
+  'bn-IN': 'ভালো চেষ্টা, চলো পরের প্রশ্নে যাই।',
+  'gu-IN': 'સરસ પ્રયાસ, ચાલો આગળ વધીએ.',
+  'kn-IN': 'ಒಳ್ಳೆಯ ಪ್ರಯತ್ನ, ಮುಂದಿನ ಪ್ರಶ್ನೆಗೆ ಹೋಗೋಣ.',
+  'ml-IN': 'നല്ല ശ്രമം, അടുത്ത ചോദ്യത്തിലേക്ക് പോകാം.',
+  'mr-IN': 'छान प्रयत्न, चला पुढे जाऊया.',
+  'od-IN': 'ଭଲ ଚେଷ୍ଟା, ଚାଲନ୍ତୁ ପରବର୍ତ୍ତୀ ପ୍ରଶ୍ନକୁ ଯିବା।',
+  'pa-IN': 'ਵਧੀਆ ਕੋਸ਼ਿਸ਼, ਚੱਲੋ ਅੱਗੇ ਵਧੀਏ।',
+  'ta-IN': 'நல்ல முயற்சி, அடுத்த கேள்விக்குப் போகலாம்.',
+  'te-IN': 'మంచి ప్రయత్నం, తర్వాతి ప్రశ్నకు వెళ్దాం.',
+  'en-IN': 'Good try — let us move to the next question.',
+};
+
+// Spoken confirmation after a reader name correction, localized across all 11 languages.
+const FIX_NAME_CONFIRMATION_PREFIX: Record<ExplanationLanguage, string> = {
+  'hi-IN': 'ठीक है — ',
+  'bn-IN': 'ঠিক আছে — ',
+  'gu-IN': 'બરાબર — ',
+  'kn-IN': 'ಸರಿ — ',
+  'ml-IN': 'ശരി — ',
+  'mr-IN': 'ठीक आहे — ',
+  'od-IN': 'ଠିକ୍ ଅଛି — ',
+  'pa-IN': 'ਠੀਕ ਹੈ — ',
+  'ta-IN': 'சரி — ',
+  'te-IN': 'సరే — ',
+  'en-IN': 'Got it — ',
+};
+
+/** Extract the target word from a spoken "what does X mean?" style utterance. */
+export function extractWordToDefine(utterance: string): string {
+  const cleaned = utterance.trim();
+  const patterns = [
+    /what\s+does\s+["'“]?([^"'”]+?)["'”]?\s+mean/i,
+    /what\s+is\s+the\s+meaning\s+of\s+["'“]?([^"'”]+?)["'”]?[?.!]?$/i,
+    /meaning\s+of\s+["'“]?([^"'”]+?)["'”]?[?.!]?$/i,
+    /["'“]?([^"'”]+?)["'”]?\s+(?:ka|ki|ke|cha|chi|che|no|ni)\s+matlab/i,
+    /["'“]?([^"'”]+?)["'”]?\s+(?:ka|ki|cha|chi)\s+arth/i,
+    /(?:^|\s)["'“]?([^\s"'”]+)["'”]?\s+arth\s+(?:kay|kya|ahe|aahe)/i,
+  ];
+  for (const pattern of patterns) {
+    const match = cleaned.match(pattern);
+    if (match && match[1] && match[1].trim()) {
+      return match[1].trim().slice(0, 120);
+    }
+  }
+  // Fallback: last meaningful token.
+  const tokens = cleaned.replace(/[?.!,]/g, ' ').split(/\s+/).filter(Boolean);
+  return (tokens[tokens.length - 1] ?? cleaned).slice(0, 120);
+}
+
+// Localized "Previously…" recap prefix for reopening a saved chapter.
+const PREVIOUSLY_PREFIX: Record<ExplanationLanguage, string> = {
+  'hi-IN': 'पहले तक — ',
+  'bn-IN': 'আগে পর্যন্ত — ',
+  'gu-IN': 'અગાઉ સુધી — ',
+  'kn-IN': 'ಹಿಂದಿನವರೆಗೆ — ',
+  'ml-IN': 'മുമ്പ് വരെ — ',
+  'mr-IN': 'आधीपर्यंत — ',
+  'od-IN': 'ପୂର୍ବରୁ — ',
+  'pa-IN': 'ਪਹਿਲਾਂ ਤੱਕ — ',
+  'ta-IN': 'முன்பு வரை — ',
+  'te-IN': 'ఇంతకు ముందు — ',
+  'en-IN': 'Previously — ',
+};
+
+/** Build a brief, spoiler-free 1–2 sentence recap strictly from the saved story graph. */
+export function buildPreviouslyRecap(
+  graph: StoryGraph,
+  language: ExplanationLanguage
+): string {
+  const summary = graph.summary_lines.map((line) => line.trim()).filter(Boolean).slice(0, 2);
+  if (summary.length === 0) {
+    return '';
+  }
+  const prefix = PREVIOUSLY_PREFIX[language] ?? 'Previously — ';
+  return `${prefix}${summary.join(' ')}`;
+}
 
 const EMPTY_STORY_GRAPH: StoryGraph = {
   characters: [],
@@ -53,9 +158,10 @@ interface PannaState {
   focusedCharacterId: string | null;
   focusedExplanation: string | null;
   connectionNotice: string | null;
+  evidenceLineId: string | null;
 }
 
-type PannaAction =
+export type PannaAction =
   | { type: 'OPEN_COVER' }
   | { type: 'CLOSE_TO_COVER' }
   | { type: 'SET_VIEW'; view: PannaView }
@@ -72,9 +178,11 @@ type PannaAction =
   | { type: 'WAKE' }
   | { type: 'INTERRUPT_TO_READING' }
   | { type: 'SET_NOTICE'; notice: string | null }
+  | { type: 'SET_EVIDENCE_LINE'; lineId: string | null }
+  | { type: 'RESTORE_CHAPTER'; finalLines: TranscriptLine[]; storyGraph: StoryGraph; explanationLanguage: ExplanationLanguage }
   | { type: 'STATUS_CONNECTED' };
 
-const INITIAL_STATE: PannaState = {
+export const INITIAL_STATE: PannaState = {
   view: 'cover',
   dotState: 'sleeping',
   appState: 'READING',
@@ -85,6 +193,7 @@ const INITIAL_STATE: PannaState = {
   focusedCharacterId: null,
   focusedExplanation: null,
   connectionNotice: null,
+  evidenceLineId: null,
 };
 
 function createSessionId(): string {
@@ -96,7 +205,41 @@ function createSessionId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function pannaReducer(state: PannaState, action: PannaAction): PannaState {
+/**
+ * Voice auto-return: a narrative `story` continuation while viewing the map folds back
+ * to the printed page so the newly spoken line is visible (never while Panna is speaking).
+ */
+export function shouldAutoReturnToReading(view: PannaView, dotState: DotState): boolean {
+  return view === 'map' && dotState !== 'speaking';
+}
+
+/**
+ * Quiet tap-to-fold: while listening on the story map, a single tap returns to the page.
+ * Tap-while-speaking stays reserved for TTS barge-in interruption.
+ */
+export function shouldFoldMapOnTap(view: PannaView, dotState: DotState): boolean {
+  return view === 'map' && dotState === 'listening';
+}
+
+/**
+ * Pick the evidence line id to wash when a recall answer is missed.
+ * Returns null unless the answer was incorrect and the index maps to a real line.
+ */
+export function selectEvidenceLineId(
+  feedback: { correct?: boolean; evidence_sentence_index?: number | null },
+  finalLines: TranscriptLine[]
+): string | null {
+  if (feedback.correct !== false) {
+    return null;
+  }
+  const idx = feedback.evidence_sentence_index;
+  if (typeof idx !== 'number' || idx < 0 || idx >= finalLines.length) {
+    return null;
+  }
+  return finalLines[idx]?.id ?? null;
+}
+
+export function pannaReducer(state: PannaState, action: PannaAction): PannaState {
   switch (action.type) {
     case 'OPEN_COVER':
       return {
@@ -120,7 +263,10 @@ function pannaReducer(state: PannaState, action: PannaAction): PannaState {
       return {
         ...state,
         dotState:
-          state.dotState === 'speaking' || state.dotState === 'reconnecting'
+          !action.text ||
+          state.dotState === 'speaking' ||
+          state.dotState === 'reconnecting' ||
+          state.dotState === 'sleeping'
             ? state.dotState
             : state.appState === 'PAUSED'
               ? 'paused'
@@ -200,11 +346,32 @@ function pannaReducer(state: PannaState, action: PannaAction): PannaState {
         focusedCharacterId: null,
         focusedExplanation: null,
         connectionNotice: null,
+        evidenceLineId: null,
       };
     case 'SET_NOTICE':
       return {
         ...state,
         connectionNotice: action.notice,
+      };
+    case 'SET_EVIDENCE_LINE':
+      return {
+        ...state,
+        evidenceLineId: action.lineId,
+      };
+    case 'RESTORE_CHAPTER':
+      return {
+        ...state,
+        view: 'reading',
+        appState: 'READING',
+        dotState: 'listening',
+        explanationLanguage: action.explanationLanguage,
+        finalLines: action.finalLines,
+        storyGraph: action.storyGraph,
+        partialText: '',
+        focusedCharacterId: null,
+        focusedExplanation: null,
+        connectionNotice: null,
+        evidenceLineId: null,
       };
     case 'STATUS_CONNECTED':
       return {
@@ -220,6 +387,46 @@ function pannaReducer(state: PannaState, action: PannaAction): PannaState {
   }
 }
 
+class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfter: number | null;
+
+  constructor(status: number, code: string, message: string, retryAfter: number | null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function parseRetryAfter(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const seconds = Number.parseInt(headerValue.trim(), 10);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+}
+
+function formatWhisperError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    if (err.status === 413 || err.code === 'session_limit_exceeded') {
+      return 'This chapter is full — close the book when you are ready for a fresh page.';
+    }
+    if (err.status === 429 || err.code === 'rate_limited') {
+      return err.retryAfter !== null
+        ? `Pausing briefly — please wait ${err.retryAfter}s before trying again.`
+        : 'Pausing briefly — please wait a moment before trying again.';
+    }
+  }
+  return fallback;
+}
+
 async function postJson<TResponse>(url: string, body: unknown): Promise<TResponse> {
   const response = await fetch(url, {
     method: 'POST',
@@ -227,7 +434,28 @@ async function postJson<TResponse>(url: string, body: unknown): Promise<TRespons
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${url}`);
+    const retryAfter = parseRetryAfter(response.headers.get('Retry-After'));
+    let code = 'http_error';
+    let message = `HTTP ${response.status} from ${url}`;
+    try {
+      const errorBody: unknown = await response.json();
+      if (isRecord(errorBody)) {
+        const detail = errorBody.detail;
+        if (isRecord(detail)) {
+          if (typeof detail.code === 'string' && detail.code.trim()) {
+            code = detail.code.trim();
+          }
+          if (typeof detail.message === 'string' && detail.message.trim()) {
+            message = detail.message.trim();
+          }
+        } else if (typeof detail === 'string' && detail.trim()) {
+          message = detail.trim();
+        }
+      }
+    } catch {
+      // Ignore non-JSON error responses and fall back to status text.
+    }
+    throw new ApiError(response.status, code, message, retryAfter);
   }
   return (await response.json()) as TResponse;
 }
@@ -243,6 +471,8 @@ export interface UsePannaMachineResult {
   focusedCharacterId: string | null;
   focusedExplanation: string | null;
   connectionNotice: string | null;
+  evidenceLineId: string | null;
+  lockedNameOverrides: Record<string, string>;
   silenceMs: number;
   openCover: () => void;
   handlePageTap: () => void;
@@ -257,6 +487,11 @@ export function usePannaMachine(): UsePannaMachineResult {
   const fadeTimersRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
   const explainingRef = useRef(false);
+  const routeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const sessionGenRef = useRef(0);
+  const turnInFlightRef = useRef(false);
+  const appStateRef = useRef<AppStateName>('READING');
+  const storyHistoryRef = useRef<string[]>([]);
 
   // Half-duplex TTS abort & recall session state (kept in refs to avoid stale closures).
   const speechAbortRef = useRef<AbortController | null>(null);
@@ -264,6 +499,9 @@ export function usePannaMachine(): UsePannaMachineResult {
   const recallQuestionsRef = useRef<string[]>([]);
   const recallIndexRef = useRef(0);
   const recallClosingRef = useRef('');
+  const lockedOverridesRef = useRef<Record<string, string>>({});
+  const pronunciationHintsRef = useRef<Record<string, string>>({});
+  const restoredRef = useRef(false);
 
   const stateRef = useRef<PannaState>(state);
   stateRef.current = state;
@@ -285,11 +523,42 @@ export function usePannaMachine(): UsePannaMachineResult {
     fadeTimersRef.current.set(lineId, timer);
   }, []);
 
+  const setAppStateSync = useCallback((appState: AppStateName, dotState?: DotState) => {
+    appStateRef.current = appState;
+    dispatch({ type: 'SET_APP_STATE', appState, dotState });
+  }, []);
+
+  const isSessionActive = useCallback(
+    (gen: number) => mountedRef.current && gen === sessionGenRef.current,
+    []
+  );
+
+  const enqueueRouteTask = useCallback((task: (gen: number) => Promise<void>): Promise<void> => {
+    const gen = sessionGenRef.current;
+    const next = routeQueueRef.current
+      .then(async () => {
+        if (!mountedRef.current || gen !== sessionGenRef.current) {
+          return;
+        }
+        await task(gen);
+      })
+      .catch((err: unknown) => {
+        debugLog('[panna:route-queue:error]', err);
+      });
+    routeQueueRef.current = next;
+    return next;
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     const timers = fadeTimersRef.current;
     return () => {
       mountedRef.current = false;
+      sessionGenRef.current += 1;
+      routeQueueRef.current = Promise.resolve();
+      turnInFlightRef.current = false;
+      explainingRef.current = false;
+      storyHistoryRef.current = [];
       speechAbortRef.current?.abort();
       for (const timer of timers.values()) {
         window.clearTimeout(timer);
@@ -297,6 +566,20 @@ export function usePannaMachine(): UsePannaMachineResult {
       timers.clear();
     };
   }, []);
+
+  // Persist text-only chapter state (never audio) whenever it changes.
+  useEffect(() => {
+    if (state.view === 'cover' && state.finalLines.length === 0 && state.storyGraph.characters.length === 0) {
+      return;
+    }
+    saveChapterState({
+      version: 1,
+      finalLines: state.finalLines,
+      storyGraph: state.storyGraph,
+      lockedNameOverrides: lockedOverridesRef.current,
+      explanationLanguage: state.explanationLanguage,
+    });
+  }, [state.finalLines, state.storyGraph, state.explanationLanguage, state.view]);
 
   const cancelActiveSpeech = useCallback(() => {
     speechSeqRef.current += 1;
@@ -311,9 +594,9 @@ export function usePannaMachine(): UsePannaMachineResult {
    * strict half-duplex mic gating. Returns true if playback finished uninterrupted.
    */
   const speakText = useCallback(
-    async (text: string, languageCode: ExplanationLanguage): Promise<boolean> => {
+    async (text: string, languageCode: ExplanationLanguage, gen?: number): Promise<boolean> => {
       const cleaned = text.trim();
-      if (!cleaned || !mountedRef.current) {
+      if (!cleaned || !mountedRef.current || (gen !== undefined && gen !== sessionGenRef.current)) {
         return false;
       }
 
@@ -336,31 +619,45 @@ export function usePannaMachine(): UsePannaMachineResult {
             text: cleaned,
             language_code: languageCode,
             pace: 0.95,
+            pronunciation_hints: pronunciationHintsRef.current,
           }),
           signal: controller.signal,
         });
         if (!response.ok) {
           throw new Error(`TTS HTTP ${response.status}`);
         }
-        const wavBytes = await response.arrayBuffer();
-        if (!mountedRef.current || speechSeqRef.current !== mySeq || controller.signal.aborted) {
+        if (
+          !mountedRef.current ||
+          speechSeqRef.current !== mySeq ||
+          controller.signal.aborted ||
+          (gen !== undefined && gen !== sessionGenRef.current)
+        ) {
           return false;
         }
-        completed = (await audioRef.current?.playWavAudio(wavBytes)) ?? false;
+        if (response.body) {
+          completed = (await audioRef.current?.playStreamAudio(response.body)) ?? false;
+        } else {
+          const wavBytes = await response.arrayBuffer();
+          completed = (await audioRef.current?.playWavAudio(wavBytes)) ?? false;
+        }
       } catch (err) {
-        if (controller.signal.aborted || speechSeqRef.current !== mySeq) {
+        if (
+          controller.signal.aborted ||
+          speechSeqRef.current !== mySeq ||
+          (gen !== undefined && gen !== sessionGenRef.current)
+        ) {
           return false;
         }
-        console.debug('[panna:tts:fallback]', err);
+        debugLog('[panna:tts:fallback]', err);
         completed = true;
       } finally {
         if (speechSeqRef.current === mySeq) {
           speechAbortRef.current = null;
           audioRef.current?.setMuted(false);
-          if (mountedRef.current) {
+          if (mountedRef.current && (gen === undefined || gen === sessionGenRef.current)) {
             dispatch({
               type: 'SET_DOT',
-              dotState: stateRef.current.appState === 'PAUSED' ? 'paused' : 'listening',
+              dotState: appStateRef.current === 'PAUSED' ? 'paused' : 'listening',
             });
           }
         }
@@ -370,7 +667,22 @@ export function usePannaMachine(): UsePannaMachineResult {
     [cancelActiveSpeech]
   );
 
-  const finishCloseBook = useCallback(async () => {
+  const finishCloseBook = useCallback(async (expectedGen?: number) => {
+    if (expectedGen !== undefined && expectedGen !== sessionGenRef.current) {
+      return;
+    }
+    const closeGen = sessionGenRef.current + 1;
+    sessionGenRef.current = closeGen;
+    routeQueueRef.current = Promise.resolve();
+    turnInFlightRef.current = false;
+    explainingRef.current = false;
+    appStateRef.current = 'READING';
+    storyHistoryRef.current = [];
+    for (const timer of fadeTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    fadeTimersRef.current.clear();
+
     cancelActiveSpeech();
     recallQuestionsRef.current = [];
     recallIndexRef.current = 0;
@@ -381,23 +693,27 @@ export function usePannaMachine(): UsePannaMachineResult {
         keep_language: true,
       });
     } catch (err) {
-      console.debug('[panna:reset:error]', err);
+      debugLog('[panna:reset:error]', err);
+    }
+    if (!isSessionActive(closeGen)) {
+      return;
     }
     audioRef.current?.stop();
-    if (mountedRef.current) {
-      dispatch({ type: 'CLOSE_TO_COVER' });
-    }
-  }, [cancelActiveSpeech]);
+    dispatch({ type: 'CLOSE_TO_COVER' });
+  }, [cancelActiveSpeech, isSessionActive]);
 
-  const startRecallFlow = useCallback(async () => {
-    dispatch({ type: 'SET_APP_STATE', appState: 'RECALL', dotState: 'thinking' });
+  const startRecallFlow = useCallback(async (gen: number) => {
+    if (!isSessionActive(gen)) {
+      return;
+    }
+    setAppStateSync('RECALL', 'thinking');
     const lang = stateRef.current.explanationLanguage;
     try {
       const recallRes = await postJson<RecallStartResponse>('/api/story/recall/start', {
         session_id: sessionIdRef.current,
       });
-      console.debug('[panna:recall:start]', recallRes);
-      if (!mountedRef.current) {
+      debugLog('[panna:recall:start]', recallRes);
+      if (!isSessionActive(gen)) {
         return;
       }
       recallClosingRef.current = recallRes.closing_message;
@@ -405,36 +721,45 @@ export function usePannaMachine(): UsePannaMachineResult {
       recallIndexRef.current = 0;
 
       if (recallRes.questions.length === 0) {
-        const done = await speakText(recallRes.closing_message, recallRes.explanation_language);
-        if (done) {
-          await finishCloseBook();
+        const done = await speakText(recallRes.closing_message, recallRes.explanation_language, gen);
+        if (done && isSessionActive(gen)) {
+          await finishCloseBook(gen);
         }
         return;
       }
-      await speakText(recallRes.questions[0], recallRes.explanation_language);
+      await speakText(recallRes.questions[0], recallRes.explanation_language, gen);
     } catch (err) {
-      console.debug('[panna:recall:error]', err);
-      await speakText(CLOSE_CONFIRM_PROMPTS[lang], lang);
-      if (mountedRef.current) {
-        dispatch({ type: 'SET_APP_STATE', appState: 'READING', dotState: 'listening' });
+      debugLog('[panna:recall:error]', err);
+      if (!isSessionActive(gen)) {
+        return;
+      }
+      const fallbackMessage = RECALL_START_FALLBACK_MESSAGES[lang];
+      await speakText(fallbackMessage, lang, gen);
+      if (isSessionActive(gen)) {
+        setAppStateSync('READING', 'listening');
+        dispatch({ type: 'SET_NOTICE', notice: fallbackMessage });
       }
     }
-  }, [finishCloseBook, speakText]);
+  }, [finishCloseBook, isSessionActive, setAppStateSync, speakText]);
 
   const handleRecallAnswer = useCallback(
-    async (answerText: string) => {
+    async (answerText: string, gen: number) => {
+      if (!isSessionActive(gen)) {
+        return;
+      }
       const idx = recallIndexRef.current;
       const questions = recallQuestionsRef.current;
       const question = questions[idx];
       const lang = stateRef.current.explanationLanguage;
 
       if (!question) {
-        await finishCloseBook();
+        await finishCloseBook(gen);
         return;
       }
 
       dispatch({ type: 'SET_DOT', dotState: 'thinking' });
       let feedbackText = '';
+      let missedEvidenceLineId: string | null = null;
       try {
         const fbRes = await postJson<RecallFeedbackResponse>('/api/story/recall/feedback', {
           session_id: sessionIdRef.current,
@@ -442,63 +767,80 @@ export function usePannaMachine(): UsePannaMachineResult {
           answer: answerText,
           question_index: idx,
         });
-        console.debug('[panna:recall:feedback]', fbRes);
+        debugLog('[panna:recall:feedback]', fbRes);
         feedbackText = fbRes.feedback;
+        missedEvidenceLineId = selectEvidenceLineId(fbRes, stateRef.current.finalLines);
       } catch (err) {
-        console.debug('[panna:recall:feedback:error]', err);
-        feedbackText =
-          lang === 'en-IN' ? 'Good try — thank you.' : 'बढ़िया कोशिश, धन्यवाद।';
+        debugLog('[panna:recall:feedback:error]', err);
+        feedbackText = RECALL_FALLBACK_FEEDBACK[lang];
       }
 
-      if (!mountedRef.current || stateRef.current.appState !== 'RECALL') {
+      if (!isSessionActive(gen) || appStateRef.current !== 'RECALL') {
         return;
+      }
+
+      // Missed answer: briefly flip back to the printed page and wash the exact evidence
+      // sentence in vermilion while Panna speaks the gentle correction aloud.
+      if (missedEvidenceLineId) {
+        dispatch({ type: 'SET_VIEW', view: 'reading' });
+        dispatch({ type: 'SET_EVIDENCE_LINE', lineId: missedEvidenceLineId });
       }
 
       const nextIdx = idx + 1;
       if (nextIdx < questions.length) {
         recallIndexRef.current = nextIdx;
-        await speakText(`${feedbackText} ${questions[nextIdx]}`, lang);
+        await speakText(`${feedbackText} ${questions[nextIdx]}`, lang, gen);
+        // Fade the wash once the next question begins.
+        if (isSessionActive(gen)) {
+          dispatch({ type: 'SET_EVIDENCE_LINE', lineId: null });
+        }
         return;
       }
 
       const closing = recallClosingRef.current;
-      const finished = await speakText(closing ? `${feedbackText} ${closing}` : feedbackText, lang);
-      if (finished && stateRef.current.appState === 'RECALL') {
-        await finishCloseBook();
+      const finished = await speakText(closing ? `${feedbackText} ${closing}` : feedbackText, lang, gen);
+      if (isSessionActive(gen)) {
+        dispatch({ type: 'SET_EVIDENCE_LINE', lineId: null });
+      }
+      if (finished && isSessionActive(gen) && appStateRef.current === 'RECALL') {
+        await finishCloseBook(gen);
       }
     },
-    [finishCloseBook, speakText]
+    [finishCloseBook, isSessionActive, speakText]
   );
 
   const handleCloseConfirmationAnswer = useCallback(
-    async (utterance: string) => {
+    async (utterance: string, gen: number) => {
+      if (!isSessionActive(gen)) {
+        return;
+      }
       dispatch({ type: 'SET_DOT', dotState: 'thinking' });
       try {
         const confirmRes = await postJson<ConfirmCloseResponse>('/api/intent/confirm-close', {
           session_id: sessionIdRef.current,
           utterance,
         });
-        console.debug('[panna:confirm-close]', confirmRes);
-        if (!mountedRef.current) {
+        debugLog('[panna:confirm-close]', confirmRes);
+        if (!isSessionActive(gen)) {
           return;
         }
         if (confirmRes.decision === 'yes') {
-          await startRecallFlow();
+          await startRecallFlow(gen);
           return;
         }
       } catch (err) {
-        console.debug('[panna:confirm-close:error]', err);
+        debugLog('[panna:confirm-close:error]', err);
       }
-      if (mountedRef.current) {
-        dispatch({ type: 'SET_APP_STATE', appState: 'READING', dotState: 'listening' });
+      if (isSessionActive(gen)) {
+        setAppStateSync('READING', 'listening');
         dispatch({ type: 'SET_NOTICE', notice: null });
       }
     },
-    [startRecallFlow]
+    [isSessionActive, setAppStateSync, startRecallFlow]
   );
 
-  const triggerExplain = useCallback(async () => {
-    if (explainingRef.current) {
+  const runExplain = useCallback(async (gen: number) => {
+    if (!isSessionActive(gen) || explainingRef.current) {
       return;
     }
     explainingRef.current = true;
@@ -510,16 +852,18 @@ export function usePannaMachine(): UsePannaMachineResult {
       const explainRes = await postJson<StoryExplainResponse>('/api/story/explain', {
         session_id: sessionId,
         explanation_language: stateRef.current.explanationLanguage,
-        app_state: stateRef.current.appState,
+        app_state: appStateRef.current,
       });
-      console.debug('[panna:story]', explainRes);
-      if (!mountedRef.current) {
+      debugLog('[panna:story]', explainRes);
+      if (!isSessionActive(gen)) {
         return;
       }
       dispatch({ type: 'SET_STORY_GRAPH', graph: explainRes.story_graph });
+      lockedOverridesRef.current = explainRes.locked_name_overrides ?? {};
       dispatch({ type: 'SET_VIEW', view: 'map' });
+      // Backend is the single authority for live WS keyterms push; keep local copy for future reconnects only.
       if (explainRes.keyterms.length > 0) {
-        audioRef.current?.updateKeyterms(explainRes.keyterms);
+        audioRef.current?.syncLocalKeyterms(explainRes.keyterms);
       }
       if (explainRes.recovered_from_error && explainRes.warning) {
         dispatch({ type: 'SET_NOTICE', notice: explainRes.warning });
@@ -527,14 +871,17 @@ export function usePannaMachine(): UsePannaMachineResult {
       }
       const summaryText = explainRes.story_graph.summary_lines.join(' ').trim();
       if (summaryText) {
-        await speakText(summaryText, explainRes.explanation_language);
+        await speakText(summaryText, explainRes.explanation_language, gen);
       }
     } catch (err) {
-      console.debug('[panna:story:error]', err);
-      if (mountedRef.current) {
+      debugLog('[panna:story:error]', err);
+      if (isSessionActive(gen)) {
         dispatch({
           type: 'SET_NOTICE',
-          notice: 'Could not update the story map just now — keeping the previous view.',
+          notice: formatWhisperError(
+            err,
+            'Could not update the story map just now — keeping the previous view.'
+          ),
         });
         if (stateRef.current.storyGraph.characters.length > 0) {
           dispatch({ type: 'SET_VIEW', view: 'map' });
@@ -542,29 +889,37 @@ export function usePannaMachine(): UsePannaMachineResult {
       }
     } finally {
       explainingRef.current = false;
-      if (mountedRef.current && stateRef.current.dotState === 'thinking') {
+      if (isSessionActive(gen) && stateRef.current.dotState === 'thinking') {
         dispatch({
           type: 'SET_DOT',
-          dotState: stateRef.current.appState === 'PAUSED' ? 'paused' : 'listening',
+          dotState: appStateRef.current === 'PAUSED' ? 'paused' : 'listening',
         });
       }
     }
-  }, [speakText]);
+  }, [isSessionActive, speakText]);
+
+  const triggerExplain = useCallback(
+    () => enqueueRouteTask((gen) => runExplain(gen)),
+    [enqueueRouteTask, runExplain]
+  );
 
   const handleNonStoryAction = useCallback(
-    async (line: TranscriptLine, intentRes: IntentResponse) => {
+    async (line: TranscriptLine, intentRes: IntentResponse, gen: number) => {
+      if (!isSessionActive(gen)) {
+        return;
+      }
       const sessionId = sessionIdRef.current;
 
       switch (intentRes.intent) {
         case 'pause':
           cancelActiveSpeech();
-          dispatch({ type: 'SET_APP_STATE', appState: 'PAUSED', dotState: 'paused' });
+          setAppStateSync('PAUSED', 'paused');
           dispatch({ type: 'SET_NOTICE', notice: null });
           return;
 
         case 'resume':
           cancelActiveSpeech();
-          dispatch({ type: 'SET_APP_STATE', appState: 'READING', dotState: 'listening' });
+          setAppStateSync('READING', 'listening');
           dispatch({ type: 'SET_FOCUS', characterId: null, explanation: null });
           dispatch({ type: 'SET_VIEW', view: 'reading' });
           dispatch({ type: 'SET_NOTICE', notice: null });
@@ -572,8 +927,8 @@ export function usePannaMachine(): UsePannaMachineResult {
 
         case 'close': {
           const lang = stateRef.current.explanationLanguage;
-          dispatch({ type: 'SET_APP_STATE', appState: 'CONFIRM_CLOSE', dotState: 'thinking' });
-          await speakText(CLOSE_CONFIRM_PROMPTS[lang], lang);
+          setAppStateSync('CONFIRM_CLOSE', 'thinking');
+          await speakText(CLOSE_CONFIRM_PROMPTS[lang], lang, gen);
           return;
         }
 
@@ -585,19 +940,20 @@ export function usePannaMachine(): UsePannaMachineResult {
               session_id: sessionId,
               explanation_language: requestedLang,
             });
-            console.debug('[panna:language]', langRes);
-            if (!mountedRef.current) {
+            debugLog('[panna:language]', langRes);
+            if (!isSessionActive(gen)) {
               return;
             }
             if (!langRes.supported) {
               const polite =
                 langRes.polite_message ??
                 'That language is not available yet — keeping the current language.';
-              await speakText(polite, langRes.explanation_language);
+              await speakText(polite, langRes.explanation_language, gen);
               return;
             }
             dispatch({ type: 'SET_EXPLANATION_LANGUAGE', language: langRes.explanation_language });
             dispatch({ type: 'SET_STORY_GRAPH', graph: langRes.story_graph });
+            lockedOverridesRef.current = langRes.locked_name_overrides ?? {};
             dispatch({ type: 'SET_NOTICE', notice: langRes.warning ?? null });
             if (langRes.story_graph.characters.length > 0 && stateRef.current.view === 'map') {
               dispatch({ type: 'SET_VIEW', view: 'map' });
@@ -605,22 +961,26 @@ export function usePannaMachine(): UsePannaMachineResult {
             if (langRes.story_graph.summary_lines.length > 0 && !langRes.recovered_from_error) {
               await speakText(
                 langRes.story_graph.summary_lines.join(' '),
-                langRes.explanation_language
+                langRes.explanation_language,
+                gen
               );
             }
           } catch (err) {
-            console.debug('[panna:language:error]', err);
-            if (mountedRef.current) {
+            debugLog('[panna:language:error]', err);
+            if (isSessionActive(gen)) {
               dispatch({
                 type: 'SET_NOTICE',
-                notice: 'Could not switch language just now — keeping the current language.',
+                notice: formatWhisperError(
+                  err,
+                  'Could not switch language just now — keeping the current language.'
+                ),
               });
             }
           } finally {
-            if (mountedRef.current && stateRef.current.dotState === 'thinking') {
+            if (isSessionActive(gen) && stateRef.current.dotState === 'thinking') {
               dispatch({
                 type: 'SET_DOT',
-                dotState: stateRef.current.appState === 'PAUSED' ? 'paused' : 'listening',
+                dotState: appStateRef.current === 'PAUSED' ? 'paused' : 'listening',
               });
             }
           }
@@ -628,7 +988,7 @@ export function usePannaMachine(): UsePannaMachineResult {
         }
 
         case 'explain':
-          await triggerExplain();
+          await runExplain(gen);
           return;
 
         case 'who_is': {
@@ -640,8 +1000,8 @@ export function usePannaMachine(): UsePannaMachineResult {
               character: target,
               utterance: line.text,
             });
-            console.debug('[panna:who-is]', whoRes);
-            if (!mountedRef.current) {
+            debugLog('[panna:who-is]', whoRes);
+            if (!isSessionActive(gen)) {
               return;
             }
             if (whoRes.character_id) {
@@ -653,15 +1013,24 @@ export function usePannaMachine(): UsePannaMachineResult {
               dispatch({ type: 'SET_VIEW', view: 'map' });
             }
             if (whoRes.explanation) {
-              await speakText(whoRes.explanation, whoRes.explanation_language);
+              await speakText(whoRes.explanation, whoRes.explanation_language, gen);
             }
           } catch (err) {
-            console.debug('[panna:who-is:error]', err);
+            debugLog('[panna:who-is:error]', err);
+            if (isSessionActive(gen)) {
+              dispatch({
+                type: 'SET_NOTICE',
+                notice: formatWhisperError(
+                  err,
+                  'Could not look up that character just now.'
+                ),
+              });
+            }
           } finally {
-            if (mountedRef.current && stateRef.current.dotState === 'thinking') {
+            if (isSessionActive(gen) && stateRef.current.dotState === 'thinking') {
               dispatch({
                 type: 'SET_DOT',
-                dotState: stateRef.current.appState === 'PAUSED' ? 'paused' : 'listening',
+                dotState: appStateRef.current === 'PAUSED' ? 'paused' : 'listening',
               });
             }
           }
@@ -675,21 +1044,79 @@ export function usePannaMachine(): UsePannaMachineResult {
               session_id: sessionId,
               utterance: line.text,
             });
-            console.debug('[panna:fix-name]', fixRes);
-            if (!mountedRef.current) {
+            debugLog('[panna:fix-name]', fixRes);
+            if (!isSessionActive(gen)) {
               return;
             }
             dispatch({ type: 'SET_STORY_GRAPH', graph: fixRes.story_graph });
+            lockedOverridesRef.current = fixRes.locked_name_overrides ?? {};
+            if (fixRes.corrected_name && fixRes.pronunciation_hint) {
+              pronunciationHintsRef.current = {
+                ...pronunciationHintsRef.current,
+                [fixRes.corrected_name]: fixRes.pronunciation_hint,
+              };
+            }
+            // Backend is the single authority for live WS keyterms push; keep local copy for future reconnects only.
             if (fixRes.keyterms.length > 0) {
-              audioRef.current?.updateKeyterms(fixRes.keyterms);
+              audioRef.current?.syncLocalKeyterms(fixRes.keyterms);
+            }
+            // Speak a short localized confirmation so the reader hears the correction landed.
+            if (fixRes.corrected_name) {
+              const confirmLang = stateRef.current.explanationLanguage;
+              const prefix = FIX_NAME_CONFIRMATION_PREFIX[confirmLang] ?? 'Got it — ';
+              await speakText(`${prefix}${fixRes.corrected_name}.`, confirmLang, gen);
             }
           } catch (err) {
-            console.debug('[panna:fix-name:error]', err);
+            debugLog('[panna:fix-name:error]', err);
+            if (isSessionActive(gen)) {
+              dispatch({
+                type: 'SET_NOTICE',
+                notice: formatWhisperError(
+                  err,
+                  'Could not update that name just now.'
+                ),
+              });
+            }
           } finally {
-            if (mountedRef.current && stateRef.current.dotState === 'thinking') {
+            if (isSessionActive(gen) && stateRef.current.dotState === 'thinking') {
               dispatch({
                 type: 'SET_DOT',
-                dotState: stateRef.current.appState === 'PAUSED' ? 'paused' : 'listening',
+                dotState: appStateRef.current === 'PAUSED' ? 'paused' : 'listening',
+              });
+            }
+          }
+          return;
+        }
+
+        case 'define_word': {
+          dispatch({ type: 'SET_DOT', dotState: 'thinking' });
+          try {
+            const word = extractWordToDefine(line.text);
+            const defRes = await postJson<DefineWordResponse>('/api/story/define-word', {
+              session_id: sessionId,
+              word,
+              utterance: line.text,
+            });
+            debugLog('[panna:define-word]', defRes);
+            if (!isSessionActive(gen)) {
+              return;
+            }
+            if (defRes.meaning) {
+              await speakText(defRes.meaning, defRes.explanation_language, gen);
+            }
+          } catch (err) {
+            debugLog('[panna:define-word:error]', err);
+            if (isSessionActive(gen)) {
+              dispatch({
+                type: 'SET_NOTICE',
+                notice: formatWhisperError(err, 'Could not look up that word just now.'),
+              });
+            }
+          } finally {
+            if (isSessionActive(gen) && stateRef.current.dotState === 'thinking') {
+              dispatch({
+                type: 'SET_DOT',
+                dotState: appStateRef.current === 'PAUSED' ? 'paused' : 'listening',
               });
             }
           }
@@ -700,20 +1127,49 @@ export function usePannaMachine(): UsePannaMachineResult {
           return;
       }
     },
-    [cancelActiveSpeech, speakText, triggerExplain]
+    [cancelActiveSpeech, isSessionActive, runExplain, setAppStateSync, speakText]
   );
 
   const classifyAndRoute = useCallback(
-    async (line: TranscriptLine, previousTwo: string[], activeAppState: AppStateName) => {
+    async (
+      line: TranscriptLine,
+      previousTwo: string[],
+      activeAppState: AppStateName,
+      gen: number
+    ) => {
+      if (!isSessionActive(gen)) {
+        return;
+      }
+
       if (activeAppState === 'CONFIRM_CLOSE') {
         scheduleFadeRemoval(line.id);
-        await handleCloseConfirmationAnswer(line.text);
+        if (turnInFlightRef.current) {
+          return;
+        }
+        turnInFlightRef.current = true;
+        try {
+          await handleCloseConfirmationAnswer(line.text, gen);
+        } finally {
+          if (gen === sessionGenRef.current) {
+            turnInFlightRef.current = false;
+          }
+        }
         return;
       }
 
       if (activeAppState === 'RECALL') {
         scheduleFadeRemoval(line.id);
-        await handleRecallAnswer(line.text);
+        if (turnInFlightRef.current) {
+          return;
+        }
+        turnInFlightRef.current = true;
+        try {
+          await handleRecallAnswer(line.text, gen);
+        } finally {
+          if (gen === sessionGenRef.current) {
+            turnInFlightRef.current = false;
+          }
+        }
         return;
       }
 
@@ -728,25 +1184,26 @@ export function usePannaMachine(): UsePannaMachineResult {
       let intentRes: IntentResponse;
       try {
         intentRes = await postJson<IntentResponse>('/api/intent', payload);
-        console.debug('[panna:intent]', {
+        debugLog('[panna:intent]', {
           sentence: line.text,
           appState: activeAppState,
           response: intentRes,
         });
       } catch (err) {
-        console.debug('[panna:intent:error]', err);
-        if (!mountedRef.current) {
+        debugLog('[panna:intent:error]', err);
+        if (!isSessionActive(gen)) {
           return;
         }
         if (activeAppState === 'PAUSED') {
           scheduleFadeRemoval(line.id);
         } else {
+          storyHistoryRef.current.push(line.text);
           dispatch({ type: 'MARK_LINE_STATUS', id: line.id, status: 'story' });
         }
         return;
       }
 
-      if (!mountedRef.current) {
+      if (!isSessionActive(gen)) {
         return;
       }
 
@@ -755,7 +1212,13 @@ export function usePannaMachine(): UsePannaMachineResult {
           scheduleFadeRemoval(line.id);
           return;
         }
+        storyHistoryRef.current.push(line.text);
         dispatch({ type: 'MARK_LINE_STATUS', id: line.id, status: 'story' });
+        // Voice auto-return: a narrative continuation while viewing the map folds back
+        // to the printed page so the newly spoken line is visible (never while speaking).
+        if (shouldAutoReturnToReading(stateRef.current.view, stateRef.current.dotState)) {
+          dispatch({ type: 'SET_VIEW', view: 'reading' });
+        }
         try {
           await postJson<unknown>('/api/story/paragraph', {
             session_id: sessionIdRef.current,
@@ -763,18 +1226,35 @@ export function usePannaMachine(): UsePannaMachineResult {
             pause_ms: line.pauseMs,
           });
         } catch (err) {
-          console.debug('[panna:paragraph:error]', err);
+          debugLog('[panna:paragraph:error]', err);
+          if (
+            isSessionActive(gen) &&
+            err instanceof ApiError &&
+            (err.status === 413 ||
+              err.code === 'session_limit_exceeded' ||
+              err.status === 429 ||
+              err.code === 'rate_limited')
+          ) {
+            dispatch({
+              type: 'SET_NOTICE',
+              notice: formatWhisperError(
+                err,
+                'Could not save that line just now — pausing briefly.'
+              ),
+            });
+          }
         }
         return;
       }
 
       scheduleFadeRemoval(line.id);
-      await handleNonStoryAction(line, intentRes);
+      await handleNonStoryAction(line, intentRes, gen);
     },
     [
       handleCloseConfirmationAnswer,
       handleNonStoryAction,
       handleRecallAnswer,
+      isSessionActive,
       scheduleFadeRemoval,
     ]
   );
@@ -801,12 +1281,6 @@ export function usePannaMachine(): UsePannaMachineResult {
           dispatch({ type: 'PARTIAL_TEXT', text: '' });
           return;
         }
-        const current = stateRef.current;
-        const previousTwo = current.finalLines
-          .filter((item) => item.status === 'story')
-          .slice(-2)
-          .map((item) => item.text);
-
         lineCounterRef.current += 1;
         const line: TranscriptLine = {
           id: `s${lineCounterRef.current}`,
@@ -816,7 +1290,31 @@ export function usePannaMachine(): UsePannaMachineResult {
           status: 'pending',
         };
         dispatch({ type: 'FINAL_LINE', line });
-        void classifyAndRoute(line, previousTwo, current.appState);
+
+        const capturedAppState = appStateRef.current;
+        const capturedRecallIndex = recallIndexRef.current;
+        if (
+          (capturedAppState === 'CONFIRM_CLOSE' || capturedAppState === 'RECALL') &&
+          turnInFlightRef.current
+        ) {
+          scheduleFadeRemoval(line.id);
+          return;
+        }
+
+        void enqueueRouteTask(async (gen) => {
+          const latestAppState = appStateRef.current;
+          // Drop stale rapid chunks queued across a CONFIRM_CLOSE -> RECALL transition or recall index step.
+          if (
+            (capturedAppState === 'CONFIRM_CLOSE' && latestAppState !== 'CONFIRM_CLOSE') ||
+            (capturedAppState === 'RECALL' &&
+              (latestAppState !== 'RECALL' || capturedRecallIndex !== recallIndexRef.current))
+          ) {
+            scheduleFadeRemoval(line.id);
+            return;
+          }
+          const previousTwo = storyHistoryRef.current.slice(-2);
+          await classifyAndRoute(line, previousTwo, latestAppState, gen);
+        });
         return;
       }
 
@@ -855,7 +1353,7 @@ export function usePannaMachine(): UsePannaMachineResult {
         });
       }
     },
-    [classifyAndRoute]
+    [classifyAndRoute, enqueueRouteTask, scheduleFadeRemoval]
   );
 
   const handleSleep = useCallback(() => {
@@ -865,6 +1363,8 @@ export function usePannaMachine(): UsePannaMachineResult {
 
   const handleMicError = useCallback(
     (reason: 'denied' | 'missing' | 'unsupported' | 'unknown') => {
+      // Never leave the ink dot pulsing as listening when mic access fails.
+      dispatch({ type: 'PARTIAL_TEXT', text: '' });
       dispatch({ type: 'SET_DOT', dotState: 'sleeping' });
       if (reason === 'denied') {
         dispatch({
@@ -895,6 +1395,60 @@ export function usePannaMachine(): UsePannaMachineResult {
     []
   );
 
+  const handleSocketTerminalClose = useCallback((code: number, reason: string) => {
+    if (code === 1000 && reason === 'client_closed') {
+      return;
+    }
+    dispatch({ type: 'PARTIAL_TEXT', text: '' });
+    dispatch({ type: 'SET_DOT', dotState: 'sleeping' });
+    if (code === 1000 && reason === 'session_timeout') {
+      dispatch({
+        type: 'SET_NOTICE',
+        notice: 'This reading session reached its time limit — tap the page to reconnect.',
+      });
+      return;
+    }
+    if (code === 1008 && reason === 'too_many_connections') {
+      dispatch({
+        type: 'SET_NOTICE',
+        notice: 'Too many open reading tabs — close one, then tap the page to retry.',
+      });
+      return;
+    }
+    if (code === 1008 && reason === 'forbidden_origin') {
+      dispatch({
+        type: 'SET_NOTICE',
+        notice: 'This page address is not permitted for live listening.',
+      });
+      return;
+    }
+    if (code === 1008 && reason === 'invalid_session_id') {
+      dispatch({
+        type: 'SET_NOTICE',
+        notice: 'Your reading session could not be verified — tap the page to restart.',
+      });
+      return;
+    }
+    if (code === 1008 && reason === 'missing_api_key') {
+      dispatch({
+        type: 'SET_NOTICE',
+        notice: 'Add your Sarvam API key in backend/.env, then tap the page to begin.',
+      });
+      return;
+    }
+    if (code === 1008 && reason === 'unsupported_stt_model') {
+      dispatch({
+        type: 'SET_NOTICE',
+        notice: 'Live listening is unavailable due to an unsupported model setting.',
+      });
+      return;
+    }
+    dispatch({
+      type: 'SET_NOTICE',
+      notice: 'Live listening paused — tap the page to reconnect.',
+    });
+  }, []);
+
   const handleSocketDrop = useCallback(() => {
     // Keep all printed story lines and story map intact while reconnecting.
     if (stateRef.current.dotState !== 'sleeping' && stateRef.current.dotState !== 'speaking') {
@@ -912,19 +1466,65 @@ export function usePannaMachine(): UsePannaMachineResult {
     onSleep: handleSleep,
     onMicError: handleMicError,
     onSocketDrop: handleSocketDrop,
+    onSocketTerminalClose: handleSocketTerminalClose,
   });
   audioRef.current = audio;
 
   const openCover = useCallback(() => {
+    sessionGenRef.current += 1;
+    routeQueueRef.current = Promise.resolve();
+    turnInFlightRef.current = false;
+    explainingRef.current = false;
+    appStateRef.current = 'READING';
+    storyHistoryRef.current = [];
+    const gen = sessionGenRef.current;
+
+    const saved = restoredRef.current ? null : loadChapterState();
+    restoredRef.current = true;
+
+    if (saved && (saved.finalLines.length > 0 || saved.storyGraph.characters.length > 0)) {
+      lockedOverridesRef.current = saved.lockedNameOverrides;
+      dispatch({
+        type: 'RESTORE_CHAPTER',
+        finalLines: saved.finalLines,
+        storyGraph: saved.storyGraph,
+        explanationLanguage: saved.explanationLanguage,
+      });
+      void audio.start();
+      void (async () => {
+        try {
+          await postJson<unknown>('/api/story/restore', {
+            session_id: sessionIdRef.current,
+            explanation_language: saved.explanationLanguage,
+            read_paragraphs: saved.finalLines.map((line) => line.text),
+            story_graph: saved.storyGraph,
+            locked_name_overrides: saved.lockedNameOverrides,
+          });
+        } catch (err) {
+          debugLog('[panna:restore:error]', err);
+        }
+        if (!isSessionActive(gen)) {
+          return;
+        }
+        const recap = buildPreviouslyRecap(saved.storyGraph, saved.explanationLanguage);
+        if (recap) {
+          await speakText(recap, saved.explanationLanguage, gen);
+        }
+      })();
+      return;
+    }
+
     dispatch({ type: 'OPEN_COVER' });
     void audio.start();
-  }, [audio]);
+  }, [audio, isSessionActive, speakText]);
 
   const handlePageTap = useCallback(() => {
     const current = stateRef.current;
     // Tap during SPEAKING: stop audio, drop buffer, unmute mic, return seamlessly to READING.
     if (current.dotState === 'speaking') {
       cancelActiveSpeech();
+      turnInFlightRef.current = false;
+      appStateRef.current = 'READING';
       recallQuestionsRef.current = [];
       recallIndexRef.current = 0;
       dispatch({ type: 'INTERRUPT_TO_READING' });
@@ -933,6 +1533,11 @@ export function usePannaMachine(): UsePannaMachineResult {
     if (current.dotState === 'sleeping') {
       dispatch({ type: 'WAKE' });
       void audio.wake();
+      return;
+    }
+    // Quiet tap-to-fold: while listening on the story map, a single tap returns to the page.
+    if (shouldFoldMapOnTap(current.view, current.dotState)) {
+      dispatch({ type: 'SET_VIEW', view: 'reading' });
     }
   }, [audio, cancelActiveSpeech]);
 
@@ -976,10 +1581,12 @@ export function usePannaMachine(): UsePannaMachineResult {
     focusedCharacterId: state.focusedCharacterId,
     focusedExplanation: state.focusedExplanation,
     connectionNotice: state.connectionNotice,
+    evidenceLineId: state.evidenceLineId,
+    lockedNameOverrides: lockedOverridesRef.current,
     silenceMs: audio.silenceMs,
     openCover,
     handlePageTap,
     triggerExplain,
-    updateKeyterms: audio.updateKeyterms,
+    updateKeyterms: audio.syncLocalKeyterms,
   };
 }

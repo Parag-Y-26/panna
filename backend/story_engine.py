@@ -7,19 +7,20 @@ deterministically after every Sarvam-105B JSON response.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from pydantic import BaseModel
-
 from schemas import (
     MAX_ACTIVE_CHARACTERS,
     MAX_RELATIONSHIP_WORDS,
     MAX_SUMMARY_LINES,
+    DefineWordResponse,
     ExplanationLanguage,
     LlmFixNameResult,
     LlmRecallFeedback,
@@ -27,6 +28,7 @@ from schemas import (
     LlmStoryPatch,
     LlmTranslatedGraph,
     LlmWhoIsResult,
+    LlmWordMeaning,
     RecallFeedbackResponse,
     RecallStartResponse,
     StoryCharacter,
@@ -102,9 +104,23 @@ RECALL_QUESTIONS_JSON_SCHEMA: dict[str, Any] = {
 RECALL_FEEDBACK_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["feedback"],
+    "required": ["feedback", "correct", "evidence_sentence_index"],
     "properties": {
         "feedback": {"type": "string"},
+        "correct": {"type": "boolean"},
+        "evidence_sentence_index": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+        },
+    },
+}
+
+WORD_MEANING_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["meaning"],
+    "properties": {
+        "meaning": {"type": "string"},
     },
 }
 
@@ -315,7 +331,7 @@ def _apply_text_overrides(text: str, overrides: dict[str, str]) -> str:
         if not wrong_key or _norm(right) == wrong_key:
             continue
         pattern = re.compile(rf"(?<!\w){re.escape(wrong_key)}(?!\w)", re.IGNORECASE)
-        updated = pattern.sub(lambda _: right, updated)
+        updated = pattern.sub(lambda _match, replacement=right: replacement, updated)
     return updated
 
 
@@ -372,6 +388,7 @@ class StorySession:
     next_char_seq: int = 1
     update_tick: int = 0
     last_accessed: float = field(default_factory=time.monotonic)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     def total_text_chars(self) -> int:
         return sum(len(paragraph) for paragraph in self.read_paragraphs)
@@ -397,11 +414,8 @@ class StorySession:
 
     def get_keyterms(self) -> list[str]:
         """Return canonical character names plus locked corrections for saaras:v4 keyterms."""
-        terms: list[str] = []
-        for char in self.all_characters.values():
-            terms.append(char.canonical_name)
-        for right_name in self.locked_name_overrides.values():
-            terms.append(right_name)
+        terms: list[str] = [char.canonical_name for char in self.all_characters.values()]
+        terms.extend(self.locked_name_overrides.values())
         return sanitize_keyterms(terms)
 
     def get_character_lookup_names(self) -> list[str]:
@@ -557,23 +571,39 @@ class StoryEngine:
     def reset_session(self, session_id: str) -> None:
         self._sessions.pop(session_id.strip() or "default", None)
 
-    def append_paragraph(self, session_id: str, text: str) -> StoryStateResponse:
+    async def append_paragraph(self, session_id: str, text: str) -> StoryStateResponse:
         cleaned = text.strip()
         if not cleaned:
             return self.get_state(session_id)
         session = self.get_session(session_id)
-        session.ensure_can_append_paragraph(cleaned)
-        session.read_paragraphs.append(cleaned)
-        return self.get_state(session_id)
+        async with session.lock:
+            session.ensure_can_append_paragraph(cleaned)
+            session.read_paragraphs.append(cleaned)
+            return StoryStateResponse(
+                session_id=session.session_id,
+                explanation_language=session.explanation_language,
+                paragraph_count=len(session.read_paragraphs),
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+            )
 
-    def set_explanation_language(
+    async def set_explanation_language(
         self,
         session_id: str,
         language: ExplanationLanguage,
     ) -> StoryStateResponse:
         session = self.get_session(session_id)
-        session.explanation_language = language
-        return self.get_state(session_id)
+        async with session.lock:
+            session.explanation_language = language
+            return StoryStateResponse(
+                session_id=session.session_id,
+                explanation_language=session.explanation_language,
+                paragraph_count=len(session.read_paragraphs),
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+            )
 
     def get_state(self, session_id: str) -> StoryStateResponse:
         key = session_id.strip() or "default"
@@ -595,6 +625,59 @@ class StoryEngine:
             locked_name_overrides=session.display_overrides(),
             keyterms=session.get_keyterms(),
         )
+
+    async def restore_session(
+        self,
+        session_id: str,
+        *,
+        explanation_language: ExplanationLanguage,
+        read_paragraphs: list[str],
+        story_graph: StoryGraph,
+        locked_name_overrides: dict[str, str],
+    ) -> StoryStateResponse:
+        """Rehydrate a session from saved text-only state, honoring paragraph/char caps."""
+        cleaned_paragraphs = [p.strip() for p in read_paragraphs if isinstance(p, str) and p.strip()]
+        if len(cleaned_paragraphs) > MAX_READ_PARAGRAPHS:
+            raise SessionLimitExceededError(
+                f"Restore exceeds maximum of {MAX_READ_PARAGRAPHS} read paragraphs."
+            )
+        if sum(len(p) for p in cleaned_paragraphs) > MAX_SESSION_TEXT_CHARS:
+            raise SessionLimitExceededError(
+                f"Restore exceeds maximum transcript size of {MAX_SESSION_TEXT_CHARS} characters."
+            )
+
+        session = self.get_session(session_id)
+        async with session.lock:
+            session.explanation_language = explanation_language
+            session.read_paragraphs = cleaned_paragraphs
+            session.last_explained_index = len(cleaned_paragraphs)
+            session.locked_name_overrides = {
+                _norm(k): v for k, v in locked_name_overrides.items() if k and v
+            }
+            session.all_characters = {}
+            session.character_recency = {}
+            session.all_relationships = {}
+            session.all_events = []
+            session.locked_character_ids = set()
+            for idx, char in enumerate(story_graph.characters):
+                session.all_characters[char.id] = char
+                session.character_recency[char.id] = idx
+                if _norm(char.canonical_name) in session.locked_name_overrides:
+                    session.locked_character_ids.add(char.id)
+            for rel in story_graph.relationships:
+                session.all_relationships[(rel.source, rel.target)] = rel
+            session.all_events = list(story_graph.events)
+            session.story_graph = session.rebuild_active_graph(
+                summary_lines=list(story_graph.summary_lines)
+            )
+            return StoryStateResponse(
+                session_id=session.session_id,
+                explanation_language=session.explanation_language,
+                paragraph_count=len(session.read_paragraphs),
+                story_graph=session.story_graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+            )
 
     def apply_patch(self, session: StorySession, patch: LlmStoryPatch) -> StoryGraph:
         """Incrementally merge a validated LLM patch without duplicating IDs or reverting locks."""
@@ -812,47 +895,60 @@ class StoryEngine:
     ) -> StoryExplainResponse:
         """Incrementally update the session's story graph from newly read text only."""
         session = self.get_session(session_id)
-        previous_index_before_explain = session.last_explained_index
+        cleaned_new = new_text.strip() if new_text is not None else ""
 
-        if new_text is not None and new_text.strip():
-            cleaned_new = new_text.strip()
-            session.ensure_can_append_paragraph(cleaned_new)
-            if explanation_language is not None:
-                session.explanation_language = explanation_language
-            session.read_paragraphs.append(cleaned_new)
-            newly_processed = cleaned_new
-            session.last_explained_index = len(session.read_paragraphs)
-        else:
-            if explanation_language is not None:
-                session.explanation_language = explanation_language
-            unread = session.read_paragraphs[session.last_explained_index :]
-            newly_processed = "\n\n".join(unread).strip()
-            session.last_explained_index = len(session.read_paragraphs)
+        # Snapshot strictly under lock; do NOT mutate language or last_explained_index before LLM succeeds.
+        async with session.lock:
+            if cleaned_new:
+                session.ensure_can_append_paragraph(cleaned_new)
+                newly_processed = cleaned_new
+                target_index = len(session.read_paragraphs)
+            else:
+                target_index = len(session.read_paragraphs)
+                unread = session.read_paragraphs[session.last_explained_index : target_index]
+                newly_processed = "\n\n".join(unread).strip()
+
+            effective_lang: ExplanationLanguage = (
+                explanation_language
+                if explanation_language is not None
+                else session.explanation_language
+            )
+            graph_snapshot = session.story_graph.model_copy(deep=True)
+            overrides_snapshot = session.display_overrides()
+            keyterms_snapshot = session.get_keyterms()
 
         if not newly_processed:
+            if explanation_language is not None:
+                async with session.lock:
+                    session.explanation_language = explanation_language
+                    session.last_explained_index = max(session.last_explained_index, target_index)
+                    effective_lang = session.explanation_language
+                    graph_snapshot = session.story_graph
+                    overrides_snapshot = session.display_overrides()
+                    keyterms_snapshot = session.get_keyterms()
             return StoryExplainResponse(
                 session_id=session.session_id,
-                explanation_language=session.explanation_language,
-                story_graph=session.story_graph,
-                locked_name_overrides=session.display_overrides(),
-                keyterms=session.get_keyterms(),
+                explanation_language=effective_lang,
+                story_graph=graph_snapshot,
+                locked_name_overrides=overrides_snapshot,
+                keyterms=keyterms_snapshot,
                 newly_processed_text="",
             )
 
-        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[session.explanation_language]
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[effective_lang]
         system_prompt = (
             f"You are Panna's incremental story-graph builder. {NO_SPOILER_RULES}\n"
             f"Write short_bio, relationship labels, events, and summary_lines in everyday spoken "
-            f"{lang_en} ({lang_native}, BCP-47 {session.explanation_language}) using its native script.\n"
+            f"{lang_en} ({lang_native}, BCP-47 {effective_lang}) using its native script.\n"
             "Merge pronouns and descriptors (e.g. 'he', 'she', 'the boy', 'वह') into the matching existing "
             "character ID instead of creating duplicate characters. Preserve existing character IDs unchanged. "
             "Return ONLY valid JSON matching the schema."
         )
         user_payload = {
-            "explanation_language": session.explanation_language,
+            "explanation_language": effective_lang,
             "explanation_language_name": lang_en,
-            "existing_story_graph": session.story_graph.model_dump(by_alias=True),
-            "locked_name_overrides": session.display_overrides(),
+            "existing_story_graph": graph_snapshot.model_dump(by_alias=True),
+            "locked_name_overrides": overrides_snapshot,
             "newly_read_text": newly_processed,
             "task": (
                 "Update the existing story graph incrementally using ONLY newly_read_text plus "
@@ -869,34 +965,44 @@ class StoryEngine:
                 LlmStoryPatch,
             )
         except Exception as exc:
-            # Never lose the previous valid map on transient LLM failure; rewind unread marker so next call retries.
+            # Never mutate language, index, paragraphs, or existing story map on LLM failure.
             if getattr(exc, "code", None) == "invalid_api_key":
                 raise
-            if new_text is not None and new_text.strip() and session.read_paragraphs:
-                session.last_explained_index = max(0, len(session.read_paragraphs) - 1)
+            async with session.lock:
+                return StoryExplainResponse(
+                    session_id=session.session_id,
+                    explanation_language=session.explanation_language,
+                    story_graph=session.story_graph,
+                    locked_name_overrides=session.display_overrides(),
+                    keyterms=session.get_keyterms(),
+                    newly_processed_text="",
+                    recovered_from_error=True,
+                    warning="Could not analyze the new passage just now; kept your previous story map.",
+                )
+
+        # Commit mutations atomically only after llm_json_fn succeeds.
+        async with session.lock:
+            if cleaned_new:
+                session.ensure_can_append_paragraph(cleaned_new)
+                appended_at_target = len(session.read_paragraphs) == target_index
+                session.read_paragraphs.append(cleaned_new)
+                if appended_at_target:
+                    session.last_explained_index = len(session.read_paragraphs)
             else:
-                session.last_explained_index = previous_index_before_explain
+                session.last_explained_index = max(session.last_explained_index, target_index)
+            if explanation_language is not None:
+                session.explanation_language = explanation_language
+            graph = self.apply_patch(session, patch)
             return StoryExplainResponse(
                 session_id=session.session_id,
                 explanation_language=session.explanation_language,
-                story_graph=session.story_graph,
+                story_graph=graph,
                 locked_name_overrides=session.display_overrides(),
                 keyterms=session.get_keyterms(),
-                newly_processed_text="",
-                recovered_from_error=True,
-                warning="Could not analyze the new passage just now; kept your previous story map.",
+                newly_processed_text=newly_processed,
+                recovered_from_error=False,
+                warning=None,
             )
-        graph = self.apply_patch(session, patch)
-        return StoryExplainResponse(
-            session_id=session.session_id,
-            explanation_language=session.explanation_language,
-            story_graph=graph,
-            locked_name_overrides=session.display_overrides(),
-            keyterms=session.get_keyterms(),
-            newly_processed_text=newly_processed,
-            recovered_from_error=False,
-            warning=None,
-        )
 
     async def who_is(
         self,
@@ -909,40 +1015,52 @@ class StoryEngine:
         """Explain one character strictly from text read aloud so far."""
         key = session_id.strip() or "default"
         existing = self.peek_session(key)
-        session = existing if existing is not None else StorySession(session_id=key)
-        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[session.explanation_language]
-        matched = session.resolve_character(character_ref)
+        if existing is not None:
+            async with existing.lock:
+                lang = existing.explanation_language
+                matched = existing.resolve_character(character_ref)
+                read_so_far = "\n\n".join(existing.read_paragraphs).strip()
+                has_chars = bool(existing.all_characters)
+                graph_snapshot = existing.story_graph.model_copy(deep=True)
+                overrides_snapshot = existing.display_overrides()
+        else:
+            lang = "hi-IN"
+            matched = None
+            read_so_far = ""
+            has_chars = False
+            graph_snapshot = StoryGraph()
+            overrides_snapshot = {}
 
-        read_so_far = "\n\n".join(session.read_paragraphs).strip()
-        if not read_so_far and not session.all_characters:
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
+        if not read_so_far and not has_chars:
             return StoryWhoIsResponse(
-                session_id=session.session_id,
+                session_id=key,
                 character_id=None,
                 canonical_name=None,
                 found=False,
                 uncertain=False,
                 explanation=(
                     "No story lines have been read yet."
-                    if session.explanation_language == "en-IN"
+                    if lang == "en-IN"
                     else f"({lang_native}) अभी तक कोई कहानी नहीं पढ़ी गई है।"
                 ),
-                explanation_language=session.explanation_language,
+                explanation_language=lang,
             )
 
         system_prompt = (
             f"You are Panna's character guide. {NO_SPOILER_RULES}\n"
-            f"Answer in everyday spoken {lang_en} ({lang_native}, {session.explanation_language}) "
+            f"Answer in everyday spoken {lang_en} ({lang_native}, {lang}) "
             "using its native script in 1 to 2 short sentences. "
             "If the character has NOT appeared in read_text, set found=false and say so plainly. "
             "Return ONLY valid JSON matching the schema."
         )
         user_payload = {
-            "explanation_language": session.explanation_language,
+            "explanation_language": lang,
             "requested_character": character_ref,
             "reader_utterance": utterance or "",
             "matched_character": matched.model_dump() if matched else None,
-            "story_graph": session.story_graph.model_dump(by_alias=True),
-            "locked_name_overrides": session.display_overrides(),
+            "story_graph": graph_snapshot.model_dump(by_alias=True),
+            "locked_name_overrides": overrides_snapshot,
             "read_text_so_far": read_so_far,
         }
         result = await llm_json_fn(
@@ -955,15 +1073,15 @@ class StoryEngine:
         char_id = matched.id if matched is not None else result.character_id
         canonical = matched.canonical_name if matched is not None else result.canonical_name
         if canonical:
-            canonical = _resolve_override(canonical, session.locked_name_overrides)
+            canonical = _resolve_override(canonical, overrides_snapshot)
         return StoryWhoIsResponse(
-            session_id=session.session_id,
+            session_id=key,
             character_id=char_id,
             canonical_name=canonical,
             found=result.found or matched is not None,
             uncertain=matched.uncertain if matched is not None else result.uncertain,
-            explanation=_apply_text_overrides(result.explanation.strip(), session.locked_name_overrides),
-            explanation_language=session.explanation_language,
+            explanation=_apply_text_overrides(result.explanation.strip(), overrides_snapshot),
+            explanation_language=lang,
         )
 
     async def fix_name(
@@ -974,21 +1092,38 @@ class StoryEngine:
         utterance: str,
     ) -> StoryFixNameResponse:
         """Extract {old_name, corrected_name}, apply immediately, and lock permanently."""
-        session = self.get_session(session_id)
+        key = session_id.strip() or "default"
+        session = self.peek_session(key)
+        if session is None:
+            return StoryFixNameResponse(
+                session_id=key,
+                old_name="",
+                corrected_name="",
+                story_graph=StoryGraph(),
+                locked_name_overrides={},
+                keyterms=[],
+                pushed_to_stt=False,
+            )
         system_prompt = (
             "Extract the reader's character-name correction from the utterance. "
             "The reader may speak in English, Hindi, Marathi, Hinglish, or another Indian language. "
             "Identify old_name (the wrong spelling currently in the story) and corrected_name "
             "(the spelling the reader wants). Prefer matching known_characters for old_name when applicable. "
+            "Also return pronunciation_hint: a short native-script phonetic spelling of corrected_name "
+            "in the reader's language (e.g. 'Raavi' -> 'रावी') so text-to-speech pronounces it accurately. "
             "Return ONLY valid JSON matching the schema."
         )
-        user_payload = {
-            "utterance": utterance,
-            "known_characters": [
+        async with session.lock:
+            known_characters = [
                 {"id": char.id, "canonical_name": char.canonical_name, "aliases": char.aliases}
                 for char in session.all_characters.values()
-            ],
-            "locked_name_overrides": session.display_overrides(),
+            ]
+            overrides_snapshot = session.display_overrides()
+
+        user_payload = {
+            "utterance": utterance,
+            "known_characters": known_characters,
+            "locked_name_overrides": overrides_snapshot,
         }
         result = await llm_json_fn(
             system_prompt,
@@ -997,16 +1132,87 @@ class StoryEngine:
             FIX_NAME_JSON_SCHEMA,
             LlmFixNameResult,
         )
-        graph = self.apply_name_override(session, result.old_name, result.corrected_name)
-        return StoryFixNameResponse(
-            session_id=session.session_id,
-            old_name=result.old_name.strip(),
-            corrected_name=result.corrected_name.strip(),
-            story_graph=graph,
-            locked_name_overrides=session.display_overrides(),
-            keyterms=session.get_keyterms(),
-            pushed_to_stt=False,
+        async with session.lock:
+            graph = self.apply_name_override(session, result.old_name, result.corrected_name)
+            hint = (result.pronunciation_hint or "").strip() or None
+            return StoryFixNameResponse(
+                session_id=session.session_id,
+                old_name=result.old_name.strip(),
+                corrected_name=result.corrected_name.strip(),
+                story_graph=graph,
+                locked_name_overrides=session.display_overrides(),
+                keyterms=session.get_keyterms(),
+                pushed_to_stt=False,
+                pronunciation_hint=hint,
+            )
+
+    async def define_word(
+        self,
+        session_id: str,
+        llm_json_fn: LlmJsonCallable[LlmWordMeaning],
+        *,
+        word: str,
+        utterance: str | None = None,
+    ) -> DefineWordResponse:
+        """Explain one word's meaning in context, grounded only in the sentence just read."""
+        key = session_id.strip() or "default"
+        existing = self.peek_session(key)
+        if existing is not None:
+            async with existing.lock:
+                lang = existing.explanation_language
+                read_so_far = "\n\n".join(existing.read_paragraphs).strip()
+                overrides_snapshot = existing.display_overrides()
+        else:
+            lang = "hi-IN"
+            read_so_far = ""
+            overrides_snapshot = {}
+
+        cleaned_word = word.strip()
+        lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
+        system_prompt = (
+            f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
+            f"Explain the meaning of the single word '{cleaned_word}' as used in the sentence just read aloud, "
+            f"in EXACTLY 1 short, warm spoken sentence in everyday {lang_en} ({lang_native}, {lang}) "
+            "using its native script. Use ONLY the read text for context; never add outside plot spoilers. "
+            "Return ONLY valid JSON matching the schema."
         )
+        user_payload = {
+            "explanation_language": lang,
+            "word": cleaned_word,
+            "reader_utterance": utterance or "",
+            "read_text_so_far": read_so_far,
+            "locked_name_overrides": overrides_snapshot,
+        }
+        try:
+            result = await llm_json_fn(
+                system_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+                "panna_word_meaning",
+                WORD_MEANING_JSON_SCHEMA,
+                LlmWordMeaning,
+            )
+            meaning = _apply_text_overrides(result.meaning.strip(), overrides_snapshot)
+            return DefineWordResponse(
+                session_id=key,
+                word=cleaned_word,
+                meaning=meaning,
+                explanation_language=lang,
+                recovered_from_error=False,
+            )
+        except Exception as exc:
+            if getattr(exc, "code", None) == "invalid_api_key":
+                raise
+            return DefineWordResponse(
+                session_id=key,
+                word=cleaned_word,
+                meaning=(
+                    f"({lang_native}) Could not look up that word just now."
+                    if lang != "en-IN"
+                    else "Could not look up that word just now."
+                ),
+                explanation_language=lang,
+                recovered_from_error=True,
+            )
 
     def apply_translation_patch(
         self,
@@ -1105,44 +1311,75 @@ class StoryEngine:
                 keyterms=existing.get_keyterms() if existing is not None else [],
             )
 
-        session = existing if existing is not None else self.get_session(key)
-
-        target_lang: ExplanationLanguage = requested  # type: ignore[assignment]
-        previous_lang = session.explanation_language
-        has_graph_content = bool(
-            session.all_characters
-            or session.all_events
-            or session.story_graph.summary_lines
-        )
-
-        if not has_graph_content:
-            session.explanation_language = target_lang
+        if existing is None and requested == "hi-IN":
+            # Default explanation language needs no persisted session entry.
             return StoryLanguageResponse(
-                session_id=session.session_id,
-                supported=True,
-                changed=(target_lang != previous_lang),
-                translated=False,
-                explanation_language=target_lang,
-                requested_language=requested,
-                polite_message=None,
-                story_graph=session.story_graph,
-                locked_name_overrides=session.display_overrides(),
-                keyterms=session.get_keyterms(),
-            )
-
-        if target_lang == previous_lang:
-            return StoryLanguageResponse(
-                session_id=session.session_id,
+                session_id=key,
                 supported=True,
                 changed=False,
                 translated=False,
-                explanation_language=target_lang,
+                explanation_language="hi-IN",
                 requested_language=requested,
                 polite_message=None,
-                story_graph=session.story_graph,
-                locked_name_overrides=session.display_overrides(),
-                keyterms=session.get_keyterms(),
+                story_graph=StoryGraph(),
+                locked_name_overrides={},
+                keyterms=[],
             )
+
+        target_lang: ExplanationLanguage = cast(ExplanationLanguage, requested)
+        session = existing if existing is not None else self.get_session(key)
+
+        async with session.lock:
+            previous_lang = session.explanation_language
+            has_graph_content = bool(
+                session.all_characters
+                or session.all_events
+                or session.story_graph.summary_lines
+            )
+
+            if not has_graph_content:
+                session.explanation_language = target_lang
+                return StoryLanguageResponse(
+                    session_id=session.session_id,
+                    supported=True,
+                    changed=(target_lang != previous_lang),
+                    translated=False,
+                    explanation_language=target_lang,
+                    requested_language=requested,
+                    polite_message=None,
+                    story_graph=session.story_graph,
+                    locked_name_overrides=session.display_overrides(),
+                    keyterms=session.get_keyterms(),
+                )
+
+            if target_lang == previous_lang:
+                return StoryLanguageResponse(
+                    session_id=session.session_id,
+                    supported=True,
+                    changed=False,
+                    translated=False,
+                    explanation_language=target_lang,
+                    requested_language=requested,
+                    polite_message=None,
+                    story_graph=session.story_graph,
+                    locked_name_overrides=session.display_overrides(),
+                    keyterms=session.get_keyterms(),
+                )
+
+            user_payload = {
+                "target_language": target_lang,
+                "target_language_name": SUPPORTED_LANGUAGE_LABELS[target_lang][0],
+                "locked_name_overrides": session.display_overrides(),
+                "characters": [
+                    {"id": char.id, "canonical_name": char.canonical_name, "short_bio": char.short_bio}
+                    for char in session.story_graph.characters
+                ],
+                "relationships": [
+                    rel.model_dump(by_alias=True) for rel in session.story_graph.relationships
+                ],
+                "events": list(session.all_events),
+                "summary_lines": list(session.story_graph.summary_lines),
+            }
 
         if llm_json_fn is None:
             raise ValueError("LLM translator is required when redrawing an existing story map.")
@@ -1157,20 +1394,6 @@ class StoryEngine:
             "Do NOT add, remove, or invent characters, relationships, events, or facts. "
             "Return ONLY valid JSON matching the schema."
         )
-        user_payload = {
-            "target_language": target_lang,
-            "target_language_name": lang_en,
-            "locked_name_overrides": session.display_overrides(),
-            "characters": [
-                {"id": char.id, "canonical_name": char.canonical_name, "short_bio": char.short_bio}
-                for char in session.story_graph.characters
-            ],
-            "relationships": [
-                rel.model_dump(by_alias=True) for rel in session.story_graph.relationships
-            ],
-            "events": list(session.all_events),
-            "summary_lines": list(session.story_graph.summary_lines),
-        }
         try:
             translated = await llm_json_fn(
                 system_prompt,
@@ -1182,39 +1405,60 @@ class StoryEngine:
         except Exception as exc:
             if getattr(exc, "code", None) == "invalid_api_key":
                 raise
+            async with session.lock:
+                return StoryLanguageResponse(
+                    session_id=session.session_id,
+                    supported=True,
+                    changed=False,
+                    translated=False,
+                    explanation_language=session.explanation_language,
+                    requested_language=requested,
+                    polite_message=None,
+                    story_graph=session.story_graph,
+                    locked_name_overrides=session.display_overrides(),
+                    keyterms=session.get_keyterms(),
+                    recovered_from_error=True,
+                    warning="Could not redraw the story map in the new language just now; kept the previous map.",
+                )
+        # Persist the new language only after translation succeeds so failures keep old state intact.
+        async with session.lock:
+            if (
+                not session.all_characters
+                and not session.all_events
+                and not session.story_graph.summary_lines
+            ):
+                return StoryLanguageResponse(
+                    session_id=session.session_id,
+                    supported=True,
+                    changed=False,
+                    translated=False,
+                    explanation_language=session.explanation_language,
+                    requested_language=requested,
+                    polite_message=None,
+                    story_graph=session.story_graph,
+                    locked_name_overrides=session.display_overrides(),
+                    keyterms=session.get_keyterms(),
+                    recovered_from_error=False,
+                    warning=None,
+                )
+            session.explanation_language = target_lang
+            updated_graph = self.apply_translation_patch(session, translated)
             return StoryLanguageResponse(
                 session_id=session.session_id,
                 supported=True,
-                changed=False,
-                translated=False,
-                explanation_language=previous_lang,
+                changed=True,
+                translated=True,
+                explanation_language=target_lang,
                 requested_language=requested,
                 polite_message=None,
-                story_graph=session.story_graph,
+                story_graph=updated_graph,
                 locked_name_overrides=session.display_overrides(),
                 keyterms=session.get_keyterms(),
-                recovered_from_error=True,
-                warning="Could not redraw the story map in the new language just now; kept the previous map.",
+                recovered_from_error=False,
+                warning=None,
             )
-        # Persist the new language only after translation succeeds so failures keep old state intact.
-        session.explanation_language = target_lang
-        updated_graph = self.apply_translation_patch(session, translated)
-        return StoryLanguageResponse(
-            session_id=session.session_id,
-            supported=True,
-            changed=True,
-            translated=True,
-            explanation_language=target_lang,
-            requested_language=requested,
-            polite_message=None,
-            story_graph=updated_graph,
-            locked_name_overrides=session.display_overrides(),
-            keyterms=session.get_keyterms(),
-            recovered_from_error=False,
-            warning=None,
-        )
 
-    def reset_session_preserve_language(self, session_id: str, *, keep_language: bool = True) -> None:
+    async def reset_session_preserve_language(self, session_id: str, *, keep_language: bool = True) -> None:
         key = session_id.strip() or "default"
         if not keep_language:
             self._sessions.pop(key, None)
@@ -1222,11 +1466,20 @@ class StoryEngine:
         existing = self.peek_session(key)
         if existing is None:
             return
-        self._sessions[key] = StorySession(
-            session_id=key,
-            explanation_language=existing.explanation_language,
-            last_accessed=time.monotonic(),
-        )
+        async with existing.lock:
+            # Reset fields in place so other coroutines share the same asyncio.Lock instance.
+            existing.read_paragraphs.clear()
+            existing.last_explained_index = 0
+            existing.story_graph = StoryGraph()
+            existing.all_characters.clear()
+            existing.character_recency.clear()
+            existing.all_relationships.clear()
+            existing.all_events.clear()
+            existing.locked_name_overrides.clear()
+            existing.locked_character_ids.clear()
+            existing.next_char_seq = 1
+            existing.update_tick = 0
+            existing.last_accessed = time.monotonic()
 
     async def generate_recall_questions(
         self,
@@ -1236,12 +1489,20 @@ class StoryEngine:
         """Generate 3 short spoiler-free recall questions strictly from read_paragraphs."""
         key = session_id.strip() or "default"
         existing = self.peek_session(key)
-        session = existing if existing is not None else StorySession(session_id=key)
-        lang = session.explanation_language
-        read_so_far = "\n\n".join(session.read_paragraphs).strip()
+        if existing is not None:
+            async with existing.lock:
+                lang = existing.explanation_language
+                paragraphs_snapshot = list(existing.read_paragraphs)
+                overrides_snapshot = existing.display_overrides()
+        else:
+            lang = "hi-IN"
+            paragraphs_snapshot = []
+            overrides_snapshot = {}
+
+        read_so_far = "\n\n".join(paragraphs_snapshot).strip()
         if not read_so_far:
             return RecallStartResponse(
-                session_id=session.session_id,
+                session_id=key,
                 explanation_language=lang,
                 has_story=False,
                 questions=[],
@@ -1259,8 +1520,8 @@ class StoryEngine:
         )
         user_payload = {
             "explanation_language": lang,
-            "locked_name_overrides": session.display_overrides(),
-            "read_paragraphs": session.read_paragraphs,
+            "locked_name_overrides": overrides_snapshot,
+            "read_paragraphs": paragraphs_snapshot,
         }
         try:
             result = await llm_json_fn(
@@ -1271,14 +1532,14 @@ class StoryEngine:
                 LlmRecallQuestions,
             )
             cleaned = [
-                _apply_text_overrides(q.strip(), session.locked_name_overrides)
+                _apply_text_overrides(q.strip(), overrides_snapshot)
                 for q in result.questions
                 if isinstance(q, str) and q.strip()
             ][:3]
             if not cleaned:
                 raise ValueError("LLM returned zero recall questions")
             return RecallStartResponse(
-                session_id=session.session_id,
+                session_id=key,
                 explanation_language=lang,
                 has_story=True,
                 questions=cleaned,
@@ -1289,7 +1550,7 @@ class StoryEngine:
             if getattr(exc, "code", None) == "invalid_api_key":
                 raise
             return RecallStartResponse(
-                session_id=session.session_id,
+                session_id=key,
                 explanation_language=lang,
                 has_story=True,
                 questions=[],
@@ -1309,20 +1570,31 @@ class StoryEngine:
         """Give a concise, warm 1-sentence spoken response strictly grounded in read_paragraphs."""
         key = session_id.strip() or "default"
         existing = self.peek_session(key)
-        session = existing if existing is not None else StorySession(session_id=key)
-        lang = session.explanation_language
+        if existing is not None:
+            async with existing.lock:
+                lang = existing.explanation_language
+                paragraphs_snapshot = list(existing.read_paragraphs)
+                overrides_snapshot = existing.display_overrides()
+        else:
+            lang = "hi-IN"
+            paragraphs_snapshot = []
+            overrides_snapshot = {}
+
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
         system_prompt = (
             f"You are Panna's gentle reading companion. {NO_SPOILER_RULES}\n"
             f"Respond to the reader's spoken recall answer in EXACTLY 1 concise, warm spoken sentence "
             f"in everyday {lang_en} ({lang_native}, {lang}) using its native script. "
             "If they missed a detail, gently share what the read text actually said. "
+            "Also return `correct` (true if the reader's answer is right or close enough) and "
+            "`evidence_sentence_index`: the 0-based index into read_paragraphs of the single sentence "
+            "that proves the correct answer (use null if none applies). Ground both strictly in read_paragraphs. "
             "Return ONLY valid JSON matching the schema."
         )
         user_payload = {
             "explanation_language": lang,
-            "locked_name_overrides": session.display_overrides(),
-            "read_paragraphs": session.read_paragraphs,
+            "locked_name_overrides": overrides_snapshot,
+            "read_paragraphs": paragraphs_snapshot,
             "question": question,
             "reader_answer": answer,
         }
@@ -1334,20 +1606,27 @@ class StoryEngine:
                 RECALL_FEEDBACK_JSON_SCHEMA,
                 LlmRecallFeedback,
             )
-            feedback = _apply_text_overrides(result.feedback.strip(), session.locked_name_overrides)
+            feedback = _apply_text_overrides(result.feedback.strip(), overrides_snapshot)
+            evidence_index = result.evidence_sentence_index
+            if evidence_index is not None and not (
+                0 <= evidence_index < len(paragraphs_snapshot)
+            ):
+                evidence_index = None
             return RecallFeedbackResponse(
-                session_id=session.session_id,
+                session_id=key,
                 explanation_language=lang,
                 question_index=question_index,
                 feedback=feedback,
                 is_last=(question_index >= 2),
+                correct=result.correct,
+                evidence_sentence_index=evidence_index,
                 recovered_from_error=False,
             )
         except Exception as exc:
             if getattr(exc, "code", None) == "invalid_api_key":
                 raise
             return RecallFeedbackResponse(
-                session_id=session.session_id,
+                session_id=key,
                 explanation_language=lang,
                 question_index=question_index,
                 feedback=RECALL_FALLBACK_FEEDBACK[lang],

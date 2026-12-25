@@ -158,14 +158,15 @@ Important Sarvam BCP-47 note: **Odia uses `od-IN`** (verified from `docs.sarvam.
 | Method / Path | Contract |
 | --- | --- |
 | `GET /api/health` | Returns `HealthResponse`: `{"status": "ok", "has_api_key": bool, "sarvam_stt_model": "saaras:v4", "phase": 1}` (never exposes `SARVAM_API_KEY`). |
-| `WS /ws/stt` | Optional `?keyterms=<JSON string array>`. Proxies in memory to `saaras:v4` realtime WS (`language_code=auto`, `mode=codemix`, `sample_rate=16000`, `encoding=linear16`). |
+| `WS /ws/stt` | First client frame must be `{"type":"init","session_id":"<16-128 URL-safe chars>","keyterms":[...]}` (no query params). Proxies in memory to `saaras:v4` realtime WS (`language_code=auto`, `mode=codemix`, `sample_rate=16000`, `encoding=linear16`). |
 
 `WS /ws/stt` wire contract (validated by Pydantic v2 models in `backend/schemas.py`):
 - **Client → Server**:
+  - First frame: `InitControl` `{"type": "init", "session_id": string, "keyterms"?: string[]}` (required within 5s; invalid/missing closes with `1008 invalid_session_id`).
   - Binary frames: 16 kHz mono signed 16-bit PCM (little-endian).
-  - Optional JSON control frames:
+  - JSON control frames:
     - `{"type": "ping"}`
-    - `KeytermsControl`: `{"type": "update_keyterms", "keyterms": string[]}` (sanitized: unique non-empty strings, max 50 items, max 64 chars each).
+    - `KeytermsControl`: `{"type": "update_keyterms", "keyterms": string[]}` (sanitized: unique non-empty strings, max 50 items, max 64 chars each; throttled to one update per 2s).
 - **Server → Client JSON events**:
   - `TranscriptEvent`: `{"type": "partial" | "final", "text": string, "pause_ms": int, "timestamp": string}`
   - `StatusEvent`: `{"type": "status", "status": "connected" | "reconnecting" | "error", "message"?: string, "timestamp": string}`

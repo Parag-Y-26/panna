@@ -15,6 +15,8 @@ export function App() {
     focusedCharacterId,
     focusedExplanation,
     connectionNotice,
+    evidenceLineId,
+    lockedNameOverrides,
     openCover,
     handlePageTap,
   } = usePannaMachine();
@@ -43,7 +45,11 @@ export function App() {
               finalLines={finalLines}
               partialText={partialText}
               dotState={dotState}
+              explanationLanguage={explanationLanguage}
               connectionNotice={connectionNotice}
+              evidenceLineId={evidenceLineId}
+              storyGraph={storyGraph}
+              lockedNameOverrides={lockedNameOverrides}
               onWake={handlePageTap}
             />
           )}

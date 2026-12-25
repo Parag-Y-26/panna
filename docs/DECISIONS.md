@@ -4,21 +4,17 @@
 - **Decision**: Build for local development first (Vite proxy -> FastAPI); defer hosting selection until closer to 27 Dec 2026.
 - **Why**: Keeps focus on core product quality while leaving the URL layout (`/api/*`, `/ws/*`) ready for single-container deployment later.
 
-## 2026-12-25 — Browser `localStorage` Persistence (Zero Server DB, Zero Audio)
-- **Decision**: Store chapters, transcripts, story maps, explanation language, and reader name corrections in browser memory + `localStorage`. Never store audio anywhere and add no server database.
-- **Why**: Preserves text across refreshes and network drops while keeping strict privacy and zero-login simplicity.
+## 2026-12-25 — Ephemeral In-Memory Sessions (Supersedes `localStorage` / Personal Book Index)
+- **Decision**: Keep chapters, transcripts, story maps, explanation language, and reader name corrections **in backend process memory only**, keyed by an ephemeral per-tab `session_id` generated with `crypto.getRandomValues`. Do **not** use `localStorage`, `sessionStorage`, `IndexedDB`, cookies, or a server database. Never store audio anywhere. Refreshing the page starts a fresh session.
+- **Why**: Strict privacy and zero-login simplicity with no stale client-side state; supersedes the earlier `localStorage` persistence and Personal Book Index proposals, which were never shipped.
 
-## 2026-12-25 — Personal Book Index (Chapters)
-- **Decision**: Inside the closed cover sits a printed Table of Contents listing only the reader's own read-aloud sessions as chapters (from `localStorage`). Reopening a chapter triggers a short spoken "Previously…" recap and continues its map.
-- **Why**: Gives readers continuity across stories/chapters without introducing login, a pre-loaded book library, or external spoilers.
+## 2026-12-25 — Close-Book Flow: Confirm Then 3-Question Recall (Supersedes On-Demand Q&A)
+- **Decision**: On `close`, Panna asks aloud to confirm (`CONFIRM_CLOSE`); declining returns to reading with zero state loss. Confirming enters `RECALL`: `sarvam-105b` generates **3 short spoiler-free recall questions** strictly from `read_paragraphs`, Panna speaks each question, listens to the answer, gives warm 1-sentence feedback, then closes back to the cover. This supersedes the earlier "no forced quiz on close / on-demand Q&A" proposal.
+- **Why**: Matches the shipped Phase 4 implementation and protects against accidental closes while grounding recall strictly in read text.
 
-## 2026-12-25 — On-Demand Oral Q&A With Evidence Highlighting (No Forced Quiz)
-- **Decision**: Closing a chapter no longer forces 3 recall questions. Whenever the reader asks for Q&A by voice, Prism routes to Q&A; if the count is unspecified, Panna asks aloud how many questions they want; `sarvam-105b` generates questions from read text only and asks them one by one. Wrong answers flip back to the printed page, highlight the exact evidence sentence, and explain aloud where the user went wrong.
-- **Why**: Removes friction at close time and turns Q&A into an active, grounded comprehension check backed by textual evidence.
-
-## 2026-12-25 — Lift Hard 8-Character Cap on Story Map
-- **Decision**: Replace "max 8 characters visible at once" with "simply add every discovered character to the diagram", gently shrinking/spreading nodes so the map stays readable without deleting people or jumping.
-- **Why**: Explicit user override of the earlier invariant; keeps the full cast visible as stories grow.
+## 2026-12-25 — Story Map Displays Max 8 Active Characters (Supersedes "Lift Cap")
+- **Decision**: Keep the **8-active-character cap** on the story map (`MAX_ACTIVE_CHARACTERS = 8` in `backend/story_engine.py`, `MAX_DISPLAY_CHARACTERS = 8` in `frontend/src/lib/mapLayout.ts`). Older character IDs are archived internally so returning characters merge cleanly without losing IDs or locked name overrides. This supersedes the earlier "lift the 8-character cap" proposal, which was never shipped.
+- **Why**: Keeps the SVG map readable and collision-free at every viewport while preserving full character history in the backend.
 
 ## 2026-12-25 — Voice-Only Return From Story Map
 - **Decision**: After displaying and speaking the story map, stay on the story map until the reader asks via voice to return to reading.
@@ -37,7 +33,7 @@
 - **Why**: Protects the tight 29 Dec hackathon timeline and ensures the core experience is rock-solid first.
 
 ## 2026-12-25 — Sarvam API Verified Details
-- **Decision**: Use `od-IN` for Odia (not `or-IN`), `criteria` + `instructions` for `sarvam-prism` `choice` questions at `POST /v2/systemone`, and handshake query-param `keyterms` (max 50 terms, <= 64 chars) with reconnect sync for `saaras:v4`.
+- **Decision**: Use `od-IN` for Odia (not `or-IN`), `criteria` + `instructions` for `sarvam-prism` `choice` questions at `POST /v2/systemone`, and an `init` JSON control frame (`{"type":"init","session_id":"...","keyterms":[...]}`) as the first `/ws/stt` message, with reconnect sync for `saaras:v4` (max 50 terms, <= 64 chars).
 - **Why**: Verified directly against `docs.sarvam.ai` to prevent runtime `422` and WS mismatch errors.
 
 ## 2026-12-25 — Rules Source (`AGENTS.md` Absent)

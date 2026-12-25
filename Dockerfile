@@ -16,10 +16,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app/backend
 RUN groupadd --system panna && useradd --system --gid panna --create-home panna
 
-COPY backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
 
-COPY backend/main.py backend/sarvam_client.py backend/schemas.py backend/story_engine.py backend/smoke_test.py backend/eval_prism.py ./
+COPY backend/main.py backend/sarvam_client.py backend/schemas.py backend/story_engine.py ./
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
 RUN chown -R panna:panna /app
@@ -29,4 +29,10 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD python -c "import os, urllib.request; port = os.getenv('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=3)"
 
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+# Single-worker only: StoryEngine, rate_limiter, and active_stt_proxies are in-memory.
+# Do not add --workers > 1 until that state is externalized (e.g. Redis/DB).
+# FORWARDED_ALLOW_IPS must list the reverse-proxy CIDR(s) so uvicorn resolves the real
+# client IP from X-Forwarded-For. On Render, render.yaml sets it to the private proxy ranges
+# (10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1); local Docker defaults to 127.0.0.1.
+# Never set it to '*' — that would let any client spoof its IP and bypass per-IP limits.
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]

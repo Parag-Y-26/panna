@@ -1,4 +1,9 @@
-"""Panna Phase 3 FastAPI server: saaras:v4 STT WS, Prism intent, Sarvam-105B story map & SPA serving."""
+"""Panna FastAPI server: saaras:v4 STT WS, Prism intent, Sarvam-105B story map, Bulbul TTS & SPA serving.
+
+Single-worker requirement: in-memory state (`StoryEngine`, `rate_limiter`,
+`active_stt_proxies`, WS connection counters) is process-local. Run uvicorn with
+`--workers 1` until this state is externalized (e.g. Redis/DB).
+"""
 
 from __future__ import annotations
 
@@ -9,30 +14,43 @@ import os
 import re
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+import httpx
+from fastapi import (
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
-
 from sarvam_client import (
     SARVAM_STT_MODEL,
+    BackendSettings,
     SaarasRealtimeProxy,
     SarvamApiError,
     ServerEvent,
+    _split_tts_chunks,
     call_sarvam_105b_json,
     classify_close_confirmation,
     classify_intent,
+    create_shared_http_client,
     load_settings,
-    synthesize_speech,
+    synthesize_speech_stream,
 )
 from schemas import (
     ConfirmCloseRequest,
     ConfirmCloseResponse,
+    DefineWordRequest,
+    DefineWordResponse,
     ErrorEvent,
     HealthResponse,
     InitControl,
@@ -53,6 +71,7 @@ from schemas import (
     StoryLanguageResponse,
     StoryParagraphRequest,
     StoryResetRequest,
+    StoryRestoreRequest,
     StoryStateResponse,
     StoryWhoIsRequest,
     StoryWhoIsResponse,
@@ -60,6 +79,7 @@ from schemas import (
     sanitize_keyterms,
     utc_now_iso,
 )
+from starlette.datastructures import MutableHeaders
 from story_engine import (
     SUPPORTED_LANGUAGE_LABELS,
     SessionLimitExceededError,
@@ -72,10 +92,12 @@ MAX_WS_BINARY_FRAME_BYTES = 65_536
 MAX_WS_TEXT_FRAME_BYTES = 8_192
 MAX_WS_PER_IP = 3
 MAX_WS_GLOBAL = 20
-MAX_WS_SESSION_SECONDS = 3600
+MAX_WS_SESSION_SECONDS = 900
 WS_INIT_TIMEOUT_SECONDS = 5.0
 KEYTERMS_UPDATE_COOLDOWN_SECONDS = 2.0
 RATE_LIMIT_WINDOW_SECONDS = 60.0
+RATE_LIMIT_WS_HANDSHAKE_PER_IP = 15
+RATE_LIMIT_WS_HANDSHAKE_GLOBAL = 60
 MAX_RATE_LIMIT_BUCKETS = 2048
 GLOBAL_BUCKET_KEY = "__global__"
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
@@ -133,8 +155,13 @@ class _SlidingWindowLimiter:
         *,
         per_ip_limit: int,
         global_limit: int | None = None,
+        cost: int = 1,
     ) -> tuple[bool, int]:
-        """Return (allowed, retry_after_seconds) atomically for per-IP and global limits."""
+        """Return (allowed, retry_after_seconds) atomically for per-IP and global limits.
+
+        `cost` consumes multiple tokens in one atomic check (used for chunked TTS).
+        """
+        tokens = max(1, cost)
         now = time.monotonic()
         cutoff = now - self._window_seconds
         self._ops += 1
@@ -145,29 +172,39 @@ class _SlidingWindowLimiter:
         ip_bucket = self._buckets.get(ip_key)
         if ip_bucket is not None:
             self._prune_bucket(ip_bucket, cutoff)
-            if len(ip_bucket) >= per_ip_limit:
-                retry_after = max(1, math.ceil(self._window_seconds - (now - ip_bucket[0])))
-                return False, retry_after
+        ip_count = len(ip_bucket) if ip_bucket is not None else 0
+        if ip_count + tokens > per_ip_limit:
+            retry_after = (
+                max(1, math.ceil(self._window_seconds - (now - ip_bucket[0])))
+                if ip_bucket
+                else 1
+            )
+            return False, retry_after
 
         global_key = f"{scope}:{GLOBAL_BUCKET_KEY}"
         global_bucket = self._buckets.get(global_key) if global_limit is not None else None
         if global_bucket is not None and global_limit is not None:
             self._prune_bucket(global_bucket, cutoff)
-            if len(global_bucket) >= global_limit:
-                retry_after = max(1, math.ceil(self._window_seconds - (now - global_bucket[0])))
-                return False, retry_after
+        global_count = len(global_bucket) if global_bucket is not None else 0
+        if global_limit is not None and global_count + tokens > global_limit:
+            retry_after = (
+                max(1, math.ceil(self._window_seconds - (now - global_bucket[0])))
+                if global_bucket
+                else 1
+            )
+            return False, retry_after
 
         if ip_bucket is None:
             self._ensure_bucket_capacity()
             ip_bucket = deque()
             self._buckets[ip_key] = ip_bucket
-        ip_bucket.append(now)
+        ip_bucket.extend([now] * tokens)
 
         if global_limit is not None:
             if global_bucket is None:
                 global_bucket = deque()
                 self._buckets[global_key] = global_bucket
-            global_bucket.append(now)
+            global_bucket.extend([now] * tokens)
 
         return True, 0
 
@@ -179,20 +216,80 @@ active_stt_proxies: dict[str, set[SaarasRealtimeProxy]] = {}
 _ws_connections_global = 0
 _ws_connections_by_ip: dict[str, int] = {}
 
-CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' https://fonts.googleapis.com; "
-    "font-src 'self' https://fonts.gstatic.com; "
-    "connect-src 'self' ws: wss:; "
-    "img-src 'self' data:; "
-    "media-src 'self' blob:; "
-    "frame-ancestors 'none'; "
-    "base-uri 'self'; "
-    "form-action 'self'"
-)
 
-app = FastAPI(title="Panna Backend (Phase 4)", version="0.4.0")
+def _is_production_env(current: BackendSettings) -> bool:
+    return current.env.strip().lower() == "production"
+
+
+def _ws_origin_from_url(url: str) -> str | None:
+    """Convert an http(s) origin into its ws(s) equivalent for CSP connect-src."""
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    return f"{ws_scheme}://{parsed.netloc.lower()}"
+
+
+def build_content_security_policy(current: BackendSettings) -> str:
+    """Build CSP: production allows only 'self' for connect-src; dev adds configured WS origins."""
+    connect_sources = ["'self'"]
+    if not _is_production_env(current):
+        for origin in current.cors_origins:
+            ws_origin = _ws_origin_from_url(origin)
+            if ws_origin and ws_origin not in connect_sources:
+                connect_sources.append(ws_origin)
+    return (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        f"connect-src {' '.join(connect_sources)}; "
+        "img-src 'self' data:; "
+        "media-src 'self' blob:; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+
+
+CONTENT_SECURITY_POLICY = build_content_security_policy(settings)
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding defense-in-depth headers without BaseHTTPMiddleware overhead."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Referrer-Policy"] = "no-referrer"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
+                headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    """Own the pooled httpx.AsyncClient for the app lifetime."""
+    application.state.http_client = create_shared_http_client()
+    try:
+        yield
+    finally:
+        await application.state.http_client.aclose()
+
+
+app = FastAPI(title="Panna Backend", version="0.5.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -200,18 +297,12 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+# Added last so it is outermost and also decorates CORS preflight responses.
+app.add_middleware(SecurityHeadersMiddleware)
 
 
-@app.middleware("http")
-async def add_security_headers(request: Request, call_next: Any) -> Response:
-    """Apply defense-in-depth HTTP security headers compatible with Fonts, AudioWorklet, and WS."""
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
-    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
-    return response
+def _get_http_client(request: Request) -> httpx.AsyncClient | None:
+    return getattr(request.app.state, "http_client", None)
 
 
 def _get_client_ip(request_or_ws: Request | WebSocket) -> str:
@@ -228,12 +319,14 @@ def _enforce_rate_limit(
     *,
     per_ip_limit: int,
     global_limit: int | None = None,
+    cost: int = 1,
 ) -> None:
     allowed, retry_after = rate_limiter.check_and_record(
         scope,
         _get_client_ip(request),
         per_ip_limit=per_ip_limit,
         global_limit=global_limit,
+        cost=cost,
     )
     if not allowed:
         raise HTTPException(
@@ -246,12 +339,30 @@ def _enforce_rate_limit(
         )
 
 
-def _is_ws_origin_allowed(websocket: WebSocket, cors_origins: list[str]) -> bool:
-    """Validate WebSocket Origin against cors_origins or same-origin Host header."""
+def _enforce_new_session_limit(request: Request, session_id: str, *, per_ip_limit: int) -> None:
+    """Rate-limit newly allocated session IDs per IP so one client cannot churn the LRU pool."""
+    if story_engine.peek_session(session_id) is not None:
+        return
+    _enforce_rate_limit(
+        request,
+        "new_session",
+        per_ip_limit=per_ip_limit,
+    )
+
+
+def _is_ws_origin_allowed(
+    websocket: WebSocket,
+    cors_origins: list[str],
+    *,
+    is_production: bool = False,
+) -> bool:
+    """Validate WebSocket Origin against cors_origins or same-origin Host header.
+
+    In production a missing Origin header is rejected; non-production allows it for CLI/local tests.
+    """
     raw_origin = websocket.headers.get("origin")
     if not raw_origin:
-        # Non-browser clients (CLI smoke tests) do not send an Origin header.
-        return True
+        return not is_production
     origin = raw_origin.strip().rstrip("/")
     if not origin or origin.lower() == "null":
         return False
@@ -268,10 +379,7 @@ def _is_ws_origin_allowed(websocket: WebSocket, cors_origins: list[str]) -> bool
         return True
 
     raw_host = websocket.headers.get("host", "").strip().lower()
-    if raw_host and parsed.netloc.lower() == raw_host:
-        return True
-
-    return False
+    return bool(raw_host and parsed.netloc.lower() == raw_host)
 
 
 def _require_session_id(raw: str | None) -> str:
@@ -309,7 +417,7 @@ def _require_api_key() -> tuple[str, Any]:
     return current.sarvam_api_key, current
 
 
-def _make_llm_caller(api_key: str, model: str):
+def _make_llm_caller(api_key: str, model: str, http_client: httpx.AsyncClient | None = None):
     async def _caller(
         system_prompt: str,
         user_prompt: str,
@@ -325,6 +433,7 @@ def _make_llm_caller(api_key: str, model: str):
             json_schema=json_schema,
             response_model=response_model,
             model=model,
+            client=http_client,
         )
 
     return _caller
@@ -398,6 +507,7 @@ async def post_intent(http_request: Request, request: IntentRequest) -> IntentRe
             character_options=character_options,
             threshold=current.intent_confidence_threshold,
             model=current.sarvam_prism_model,
+            client=_get_http_client(http_request),
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -414,10 +524,16 @@ async def post_story_paragraph(http_request: Request, request: StoryParagraphReq
         http_request,
         "paragraph",
         per_ip_limit=current.rate_limit_paragraph_per_ip,
+        global_limit=current.rate_limit_paragraph_global,
     )
     session_id = _require_session_id(request.session_id)
+    _enforce_new_session_limit(
+        http_request,
+        session_id,
+        per_ip_limit=current.rate_limit_new_session_per_ip,
+    )
     try:
-        return story_engine.append_paragraph(session_id, request.text)
+        return await story_engine.append_paragraph(session_id, request.text)
     except SessionLimitExceededError as exc:
         raise HTTPException(
             status_code=413,
@@ -454,10 +570,20 @@ async def post_story_language(http_request: Request, request: StoryLanguageReque
     current_lang = session.explanation_language if session is not None else "hi-IN"
 
     if requested not in SUPPORTED_LANGUAGE_LABELS or not has_graph or requested == current_lang:
+        if (
+            requested in SUPPORTED_LANGUAGE_LABELS
+            and session is None
+            and requested != "hi-IN"
+        ):
+            _enforce_new_session_limit(
+                http_request,
+                session_id,
+                per_ip_limit=current.rate_limit_new_session_per_ip,
+            )
         return await story_engine.change_language(session_id, requested, llm_json_fn=None)
 
     api_key, current = _require_api_key()
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         return await story_engine.change_language(session_id, requested, llm_json_fn=llm_caller)
     except SarvamApiError as exc:
@@ -469,9 +595,17 @@ async def post_story_language(http_request: Request, request: StoryLanguageReque
 
 @app.get("/api/story/state", response_model=StoryStateResponse)
 async def get_story_state(
+    http_request: Request,
     x_panna_session_id: str | None = Header(default=None, alias="X-Panna-Session-Id"),
 ) -> StoryStateResponse:
     """Return the current in-memory story graph state for a session via header."""
+    current = load_settings()
+    _enforce_rate_limit(
+        http_request,
+        "state",
+        per_ip_limit=current.rate_limit_state_per_ip,
+        global_limit=current.rate_limit_state_global,
+    )
     return story_engine.get_state(_require_session_id(x_panna_session_id))
 
 
@@ -487,7 +621,12 @@ async def post_story_explain(http_request: Request, request: StoryExplainRequest
     )
     api_key, current = _require_api_key()
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model)
+    _enforce_new_session_limit(
+        http_request,
+        session_id,
+        per_ip_limit=current.rate_limit_new_session_per_ip,
+    )
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         result = await story_engine.explain(
             session_id,
@@ -523,7 +662,7 @@ async def post_story_who_is(http_request: Request, request: StoryWhoIsRequest) -
     )
     api_key, current = _require_api_key()
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         return await story_engine.who_is(
             session_id,
@@ -550,7 +689,7 @@ async def post_story_fix_name(http_request: Request, request: StoryFixNameReques
     )
     api_key, current = _require_api_key()
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         result = await story_engine.fix_name(
             session_id,
@@ -574,30 +713,39 @@ async def post_story_fix_name(http_request: Request, request: StoryFixNameReques
 
 @app.post("/api/tts")
 async def post_tts(http_request: Request, request: TtsRequest) -> Response:
-    """Synthesize spoken audio via bulbul:v4-flash strictly in memory (audio/wav)."""
+    """Stream spoken audio via bulbul:v4-flash `/text-to-speech/stream` (audio/mpeg)."""
     current = load_settings()
+    # Chunk-weighted rate limit: each upstream TTS call costs one token so a 5000-char
+    # request (3 chunks) cannot bypass the per-minute TTS budget.
+    tts_chunk_count = len(_split_tts_chunks(request.text))
     _enforce_rate_limit(
         http_request,
         "tts",
         per_ip_limit=current.rate_limit_tts_per_ip,
         global_limit=current.rate_limit_tts_global,
+        cost=tts_chunk_count,
     )
     api_key, _ = _require_api_key()
-    try:
-        wav_bytes = await synthesize_speech(
-            api_key=api_key,
-            text=request.text,
-            language_code=request.language_code,
-            pace=request.pace,
-        )
-    except SarvamApiError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"code": exc.code, "message": exc.message},
-        ) from exc
-    return Response(
-        content=wav_bytes,
-        media_type="audio/wav",
+    http_client = _get_http_client(http_request)
+
+    async def _audio_stream():
+        try:
+            async for chunk in synthesize_speech_stream(
+                api_key=api_key,
+                text=request.text,
+                language_code=request.language_code,
+                pace=request.pace,
+                client=http_client,
+                pronunciation_hints=request.pronunciation_hints,
+            ):
+                yield chunk
+        except SarvamApiError:
+            # Headers are already sent once streaming starts; end the stream cleanly.
+            return
+
+    return StreamingResponse(
+        _audio_stream(),
+        media_type="audio/mpeg",
         headers={"Cache-Control": "no-store"},
     )
 
@@ -623,6 +771,7 @@ async def post_confirm_close(http_request: Request, request: ConfirmCloseRequest
             explanation_language=explanation_language,
             threshold=current.intent_confidence_threshold,
             model=current.sarvam_prism_model,
+            client=_get_http_client(http_request),
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -643,7 +792,7 @@ async def post_recall_start(http_request: Request, request: RecallStartRequest) 
     )
     api_key, current = _require_api_key()
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         return await story_engine.generate_recall_questions(session_id, llm_caller)
     except SarvamApiError as exc:
@@ -665,7 +814,7 @@ async def post_recall_feedback(http_request: Request, request: RecallFeedbackReq
     )
     api_key, current = _require_api_key()
     session_id = _require_session_id(request.session_id)
-    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
     try:
         return await story_engine.evaluate_recall_answer(
             session_id,
@@ -681,12 +830,77 @@ async def post_recall_feedback(http_request: Request, request: RecallFeedbackReq
         ) from exc
 
 
-@app.post("/api/story/reset", response_model=StoryStateResponse)
-async def post_story_reset(request: StoryResetRequest) -> StoryStateResponse:
-    """Reset the active chapter state when closing cleanly back to BookCover."""
+@app.post("/api/story/define-word", response_model=DefineWordResponse)
+async def post_define_word(http_request: Request, request: DefineWordRequest) -> DefineWordResponse:
+    """Explain one word's meaning in context, grounded only in text read aloud."""
+    current = load_settings()
+    _enforce_rate_limit(
+        http_request,
+        "llm",
+        per_ip_limit=current.rate_limit_llm_per_ip,
+        global_limit=current.rate_limit_llm_global,
+    )
+    api_key, current = _require_api_key()
     session_id = _require_session_id(request.session_id)
-    story_engine.reset_session_preserve_language(session_id, keep_language=request.keep_language)
+    llm_caller = _make_llm_caller(api_key, current.sarvam_llm_model, _get_http_client(http_request))
+    try:
+        return await story_engine.define_word(
+            session_id,
+            llm_caller,
+            word=request.word,
+            utterance=request.utterance,
+        )
+    except SarvamApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@app.post("/api/story/reset", response_model=StoryStateResponse)
+async def post_story_reset(http_request: Request, request: StoryResetRequest) -> StoryStateResponse:
+    """Reset the active chapter state when closing cleanly back to BookCover."""
+    current = load_settings()
+    _enforce_rate_limit(
+        http_request,
+        "reset",
+        per_ip_limit=current.rate_limit_reset_per_ip,
+        global_limit=current.rate_limit_reset_global,
+    )
+    session_id = _require_session_id(request.session_id)
+    await story_engine.reset_session_preserve_language(session_id, keep_language=request.keep_language)
     return story_engine.get_state(session_id)
+
+
+@app.post("/api/story/restore", response_model=StoryStateResponse)
+async def post_story_restore(http_request: Request, request: StoryRestoreRequest) -> StoryStateResponse:
+    """Rehydrate a backend session from the client's saved text-only chapter state."""
+    current = load_settings()
+    _enforce_rate_limit(
+        http_request,
+        "restore",
+        per_ip_limit=current.rate_limit_reset_per_ip,
+        global_limit=current.rate_limit_reset_global,
+    )
+    session_id = _require_session_id(request.session_id)
+    _enforce_new_session_limit(
+        http_request,
+        session_id,
+        per_ip_limit=current.rate_limit_new_session_per_ip,
+    )
+    try:
+        return await story_engine.restore_session(
+            session_id,
+            explanation_language=request.explanation_language,
+            read_paragraphs=request.read_paragraphs,
+            story_graph=request.story_graph,
+            locked_name_overrides=request.locked_name_overrides,
+        )
+    except SessionLimitExceededError as exc:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "session_limit_exceeded", "message": str(exc)},
+        ) from exc
 
 
 @app.websocket("/ws/stt")
@@ -695,11 +909,25 @@ async def websocket_stt(websocket: WebSocket) -> None:
     global _ws_connections_global
     current = load_settings()
 
-    if not _is_ws_origin_allowed(websocket, current.cors_origins):
+    if not _is_ws_origin_allowed(
+        websocket,
+        current.cors_origins,
+        is_production=_is_production_env(current),
+    ):
         await websocket.close(code=1008, reason="forbidden_origin")
         return
 
     client_ip = _get_client_ip(websocket)
+    handshake_allowed, _ = rate_limiter.check_and_record(
+        "ws_handshake",
+        client_ip,
+        per_ip_limit=RATE_LIMIT_WS_HANDSHAKE_PER_IP,
+        global_limit=RATE_LIMIT_WS_HANDSHAKE_GLOBAL,
+    )
+    if not handshake_allowed:
+        await websocket.close(code=1008, reason="rate_limited")
+        return
+
     if (
         _ws_connections_global >= MAX_WS_GLOBAL
         or _ws_connections_by_ip.get(client_ip, 0) >= MAX_WS_PER_IP

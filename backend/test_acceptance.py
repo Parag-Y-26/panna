@@ -16,25 +16,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import os
+import json
 import re
 import subprocess
-import sys
 import time
 import typing
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from starlette.websockets import WebSocketDisconnect
 from unittest.mock import patch
 
-import httpx
-from sarvamai.text_to_speech.client import TextToSpeechClient
-
 import eval_prism
+import httpx
 import main as backend_main
 import sarvam_client
 from fastapi.testclient import TestClient
+from sarvamai.text_to_speech.client import TextToSpeechClient
 from schemas import (
     ExplanationLanguage,
     LlmStoryPatch,
@@ -45,12 +42,14 @@ from schemas import (
     StoryRelationship,
     StoryStateResponse,
 )
+from starlette.websockets import WebSocketDisconnect
 from story_engine import (
     MAX_ALL_CHARACTERS,
     MAX_ALL_EVENTS,
     MAX_READ_PARAGRAPHS,
     MAX_SESSION_TEXT_CHARS,
     MAX_SESSIONS,
+    RECALL_FALLBACK_FEEDBACK,
     SESSION_TTL_SECONDS,
     SUPPORTED_LANGUAGE_LABELS,
     SessionLimitExceededError,
@@ -131,11 +130,20 @@ def _check_security_and_no_audio(api_key: str | None) -> CheckResult:
         for pattern in SECRET_PATTERNS:
             if pattern.search(text):
                 issues.append(f"secret marker in {file_path.relative_to(REPO_ROOT)}")
-        if "<button" in text.lower():
+        if "<button" in text.lower() and ".test." not in file_path.name:
             issues.append(f"<button> element found in {file_path.relative_to(REPO_ROOT)}")
-        for storage_tok in ("localStorage", "sessionStorage", "indexedDB"):
+        # Text-only localStorage persistence is allowed (chapterStorage.ts); audio/blob
+        # persistence and other browser storage are forbidden everywhere.
+        for storage_tok in ("sessionStorage", "indexedDB"):
             if storage_tok in text:
                 issues.append(f"{storage_tok} found in {file_path.relative_to(REPO_ROOT)}")
+        if "localStorage" in text and file_path.name not in ("chapterStorage.ts", "chapterStorage.test.ts"):
+            issues.append(f"localStorage outside chapterStorage.ts in {file_path.relative_to(REPO_ROOT)}")
+        if file_path.name == "chapterStorage.ts":
+            # Strip comments so prose like "never stores audio" doesn't trip the scan.
+            code_only = re.sub(r"//.*?$|/\*.*?\*/", "", text, flags=re.MULTILINE | re.DOTALL)
+            if any(tok in code_only for tok in ("AudioBuffer", "Blob(", "ArrayBuffer", "PCM")):
+                issues.append(f"audio/blob persistence token in {file_path.relative_to(REPO_ROOT)}")
 
     # Check backend/ & repo root (excluding .venv and node_modules) for stray audio files.
     for base in (BACKEND_DIR, FRONTEND_DIR / "src", FRONTEND_DIR / "public"):
@@ -348,7 +356,7 @@ async def _check_11_langs_contract_offline() -> CheckResult:
         "10 Indian + English TTS/schema contract",
         "offline",
         "PASS" if ok else "FAIL",
-        f"11/11 languages & speakers verified (Odia=od-IN)",
+        "11/11 languages & speakers verified (Odia=od-IN)",
     )
 
 
@@ -398,7 +406,7 @@ async def _check_resilience_offline() -> CheckResult:
     )
 
 
-def _check_unknown_session_no_alloc() -> CheckResult:
+async def _check_unknown_session_no_alloc() -> CheckResult:
     backend_main.story_engine._sessions.clear()
     client = TestClient(backend_main.app)
     unknown_id = "unknown-session-0001"
@@ -417,7 +425,7 @@ def _check_unknown_session_no_alloc() -> CheckResult:
     after_unsup = len(backend_main.story_engine._sessions)
 
     # Verify reset with keep_language=False pops an existing session instead of keeping an empty shell.
-    backend_main.story_engine.append_paragraph(pop_id, "Ravi walked.")
+    await backend_main.story_engine.append_paragraph(pop_id, "Ravi walked.")
     assert pop_id in backend_main.story_engine._sessions
     r_reset = client.post("/api/story/reset", json={"session_id": pop_id, "keep_language": False})
     after_reset_pop = (
@@ -432,7 +440,7 @@ def _check_unknown_session_no_alloc() -> CheckResult:
     sess.read_paragraphs.append("One line.")
     old_ts = time.monotonic() - 120.0
     sess.last_accessed = old_ts
-    eng.reset_session_preserve_language("keep-me", keep_language=True)
+    await eng.reset_session_preserve_language("keep-me", keep_language=True)
     refreshed = eng._sessions["keep-me"]
     reset_keep_ok = (
         refreshed.explanation_language == "ta-IN"
@@ -443,7 +451,7 @@ def _check_unknown_session_no_alloc() -> CheckResult:
     # Verify reset on a TTL-expired session pops it rather than resurrecting stale state.
     expired_sess = eng.get_session("expired-reset")
     expired_sess.last_accessed = time.monotonic() - (SESSION_TTL_SECONDS + 10.0)
-    eng.reset_session_preserve_language("expired-reset", keep_language=True)
+    await eng.reset_session_preserve_language("expired-reset", keep_language=True)
     expired_popped_ok = "expired-reset" not in eng._sessions
 
     ok = (
@@ -512,10 +520,10 @@ async def _check_per_session_caps_and_http_413() -> CheckResult:
 
     # 1. Paragraph count cap (200) on append_paragraph & explain.
     for idx in range(MAX_READ_PARAGRAPHS):
-        eng.append_paragraph("p-cap", f"Line {idx}")
+        await eng.append_paragraph("p-cap", f"Line {idx}")
     para_append_rejected = False
     try:
-        eng.append_paragraph("p-cap", "One too many")
+        await eng.append_paragraph("p-cap", "One too many")
     except SessionLimitExceededError:
         para_append_rejected = True
 
@@ -536,10 +544,10 @@ async def _check_per_session_caps_and_http_413() -> CheckResult:
     # 2. Total character cap (64_000) on append_paragraph & explain.
     chunk = "a" * 3200
     for _ in range(MAX_SESSION_TEXT_CHARS // 3200):
-        eng.append_paragraph("c-cap", chunk)
+        await eng.append_paragraph("c-cap", chunk)
     char_append_rejected = False
     try:
-        eng.append_paragraph("c-cap", "x")
+        await eng.append_paragraph("c-cap", "x")
     except SessionLimitExceededError:
         char_append_rejected = True
     char_explain_rejected = False
@@ -553,7 +561,7 @@ async def _check_per_session_caps_and_http_413() -> CheckResult:
     backend_main.story_engine._sessions.clear()
     http_cap_id = "http-cap-session-001"
     for idx in range(MAX_READ_PARAGRAPHS):
-        backend_main.story_engine.append_paragraph(http_cap_id, f"P{idx}")
+        await backend_main.story_engine.append_paragraph(http_cap_id, f"P{idx}")
     client = TestClient(backend_main.app)
     r_413_para = client.post("/api/story/paragraph", json={"session_id": http_cap_id, "text": "Extra"})
     with patch.object(
@@ -653,14 +661,18 @@ def _check_regex_override_backslash_safety() -> CheckResult:
 
 
 def _check_http_rate_limit_and_proxy_trust() -> CheckResult:
-    # 1. Verify Dockerfile restricts forwarded-allow-ips and never uses '*'.
+    # 1. Verify Dockerfile uses exec uvicorn (PID 1 SIGTERM), non-root user, and restricted proxy IPs.
     dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     docker_ok = (
-        '--forwarded-allow-ips=\\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\\"' in dockerfile_text
+        "exec uvicorn main:app" in dockerfile_text
+        and "USER panna" in dockerfile_text
+        and '--forwarded-allow-ips=\\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\\"' in dockerfile_text
         and "--forwarded-allow-ips='*'" not in dockerfile_text
         and '--forwarded-allow-ips=\\"*\\"' not in dockerfile_text
         and '--forwarded-allow-ips="*"' not in dockerfile_text
     )
+    render_text = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
+    render_ok = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1" in render_text
 
     # 2. Verify _get_client_ip ignores spoofed X-Forwarded-For and relies on client.host.
     class _FakeClient:
@@ -668,7 +680,7 @@ def _check_http_rate_limit_and_proxy_trust() -> CheckResult:
 
     class _FakeReq:
         client = _FakeClient()
-        headers = {"x-forwarded-for": "1.2.3.4"}
+        headers: typing.ClassVar[dict[str, str]] = {"x-forwarded-for": "1.2.3.4"}
 
     ip_ok = backend_main._get_client_ip(_FakeReq()) == "198.51.100.42"  # type: ignore[arg-type]
 
@@ -746,6 +758,7 @@ def _check_http_rate_limit_and_proxy_trust() -> CheckResult:
 
     ok = (
         docker_ok
+        and render_ok
         and ip_ok
         and llm_429_ok
         and tts_429_ok
@@ -758,8 +771,8 @@ def _check_http_rate_limit_and_proxy_trust() -> CheckResult:
         "offline",
         "PASS" if ok else "FAIL",
         (
-            f"docker={docker_ok}, ip={ip_ok}, llm429={llm_429_ok}, tts429={tts_429_ok}, "
-            f"para429={para_429_ok}, bound={bucket_bound_ok}, global={global_ok}"
+            f"docker={docker_ok}, render={render_ok}, ip={ip_ok}, llm429={llm_429_ok}, "
+            f"tts429={tts_429_ok}, para429={para_429_ok}, bound={bucket_bound_ok}, global={global_ok}"
         ),
     )
 
@@ -1006,16 +1019,18 @@ def _check_session_id_isolation() -> CheckResult:
                 ws_reject_ok = False
 
         # Timeout waiting for init frame closes with 1008.
-        with patch.object(backend_main, "WS_INIT_TIMEOUT_SECONDS", 0.05):
-            with client.websocket_connect("/ws/stt") as ws:
-                evt = ws.receive_json()
-                closed_1008 = False
-                try:
-                    ws.receive_json()
-                except WebSocketDisconnect as exc:
-                    closed_1008 = exc.code == 1008
-                if evt.get("code") != "invalid_session_id" or not closed_1008:
-                    ws_reject_ok = False
+        with (
+            patch.object(backend_main, "WS_INIT_TIMEOUT_SECONDS", 0.05),
+            client.websocket_connect("/ws/stt") as ws,
+        ):
+            evt = ws.receive_json()
+            closed_1008 = False
+            try:
+                ws.receive_json()
+            except WebSocketDisconnect as exc:
+                closed_1008 = exc.code == 1008
+            if evt.get("code") != "invalid_session_id" or not closed_1008:
+                ws_reject_ok = False
 
     # 3. Verify frontend removed session_id from WS URL, gates PCM on init, and drops Math.random().
     audio_src = (FRONTEND_DIR / "src" / "hooks" / "useAudioStream.ts").read_text(encoding="utf-8")
@@ -1035,6 +1050,539 @@ def _check_session_id_isolation() -> CheckResult:
         "offline",
         "PASS" if ok else "FAIL",
         f"http422={http_ok}, ws1008={ws_reject_ok}, fe_init_csprng={fe_ok}",
+    )
+
+
+async def _check_cr02_session_dos_gaps() -> CheckResult:
+    backend_main.rate_limiter.reset()
+    backend_main.story_engine._sessions.clear()
+    client = TestClient(backend_main.app)
+
+    # 1. Unknown session_id + default "hi-IN" on /api/story/language must NOT allocate a session.
+    r_hi = client.post(
+        "/api/story/language",
+        json={"session_id": "unknown-default-hi-01", "explanation_language": "hi-IN"},
+    )
+    hi_no_alloc_ok = (
+        r_hi.status_code == 200
+        and r_hi.json()["supported"] is True
+        and r_hi.json()["changed"] is False
+        and r_hi.json()["explanation_language"] == "hi-IN"
+        and len(backend_main.story_engine._sessions) == 0
+    )
+
+    # 2. StoryEngine.fix_name & StoryEngine.who_is must NOT allocate for unknown session_id.
+    eng = StoryEngine()
+
+    async def fail_if_called(sys_p: str, usr: str, name: str, schema: dict, model: type):
+        raise AssertionError("LLM must not be called on unknown empty session")
+
+    r_who = await eng.who_is("unknown-whois-sess-01", fail_if_called, character_ref="Ravi")
+    r_fix = await eng.fix_name("unknown-fixname-ss-01", fail_if_called, utterance="Raavi not Ravi")
+    who_fix_no_alloc_ok = (
+        not r_who.found
+        and r_fix.old_name == ""
+        and r_fix.corrected_name == ""
+        and len(eng._sessions) == 0
+    )
+
+    # 3. GET /api/story/state & POST /api/story/reset enforce HTTP 429; paragraph enforces global limit.
+    tight = sarvam_client.BackendSettings(
+        sarvam_api_key=None,
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+        rate_limit_state_per_ip=2,
+        rate_limit_state_global=10,
+        rate_limit_reset_per_ip=2,
+        rate_limit_reset_global=10,
+        rate_limit_paragraph_per_ip=50,
+        rate_limit_paragraph_global=3,
+        rate_limit_new_session_per_ip=5,
+    )
+    with patch.object(backend_main, "load_settings", return_value=tight):
+        hdr = {"X-Panna-Session-Id": "state-rl-session-0001"}
+        s1 = client.get("/api/story/state", headers=hdr)
+        s2 = client.get("/api/story/state", headers=hdr)
+        s3 = client.get("/api/story/state", headers=hdr)
+        state_429_ok = (
+            s1.status_code == 200
+            and s2.status_code == 200
+            and s3.status_code == 429
+            and int(s3.headers.get("Retry-After", "0")) >= 1
+        )
+
+        rs_body = {"session_id": "reset-rl-session-0001", "keep_language": False}
+        rs1 = client.post("/api/story/reset", json=rs_body)
+        rs2 = client.post("/api/story/reset", json=rs_body)
+        rs3 = client.post("/api/story/reset", json=rs_body)
+        reset_429_ok = (
+            rs1.status_code == 200
+            and rs2.status_code == 200
+            and rs3.status_code == 429
+            and int(rs3.headers.get("Retry-After", "0")) >= 1
+        )
+
+        # Global paragraph cap (3) stops the 4th write even on the same session.
+        para_sid = "para-global-sess-0001"
+        p1 = client.post("/api/story/paragraph", json={"session_id": para_sid, "text": "L1"})
+        p2 = client.post("/api/story/paragraph", json={"session_id": para_sid, "text": "L2"})
+        p3 = client.post("/api/story/paragraph", json={"session_id": para_sid, "text": "L3"})
+        p4 = client.post("/api/story/paragraph", json={"session_id": para_sid, "text": "L4"})
+        para_global_ok = (
+            p1.status_code == 200
+            and p2.status_code == 200
+            and p3.status_code == 200
+            and p4.status_code == 429
+        )
+
+    # 4. Rotating fresh session_ids from one IP hits new-session cap (5/min) without evicting existing session.
+    backend_main.rate_limiter.reset()
+    backend_main.story_engine._sessions.clear()
+    victim_id = "existing-victim-sess1"
+    await backend_main.story_engine.append_paragraph(victim_id, "Protected line.")
+
+    new_sess_settings = sarvam_client.BackendSettings(
+        sarvam_api_key=None,
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+        rate_limit_paragraph_per_ip=50,
+        rate_limit_paragraph_global=100,
+        rate_limit_new_session_per_ip=5,
+    )
+    with patch.object(backend_main, "load_settings", return_value=new_sess_settings):
+        statuses = [
+            client.post(
+                "/api/story/paragraph",
+                json={"session_id": f"rotating-sess-00000{i}", "text": "Spam."},
+            ).status_code
+            for i in range(6)
+        ]
+        # Existing victim session still accepts paragraphs without hitting new-session cap.
+        existing_ok = (
+            client.post(
+                "/api/story/paragraph",
+                json={"session_id": victim_id, "text": "Second line."},
+            ).status_code
+            == 200
+        )
+    new_session_cap_ok = (
+        statuses == [200, 200, 200, 200, 200, 429]
+        and victim_id in backend_main.story_engine._sessions
+        and len(backend_main.story_engine._sessions) == 6
+        and existing_ok
+    )
+
+    backend_main.rate_limiter.reset()
+    backend_main.story_engine._sessions.clear()
+
+    ok = (
+        hi_no_alloc_ok
+        and who_fix_no_alloc_ok
+        and state_429_ok
+        and reset_429_ok
+        and para_global_ok
+        and new_session_cap_ok
+    )
+    return CheckResult(
+        "CR-02 session-alloc & rate-limit gaps",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"hi={hi_no_alloc_ok}, who_fix={who_fix_no_alloc_ok}, state429={state_429_ok}, "
+            f"reset429={reset_429_ok}, para_glob={para_global_ok}, new_cap={new_session_cap_ok}"
+        ),
+    )
+
+
+async def _check_cr05_cr06_concurrency() -> CheckResult:
+    # 1. CR-05: Failed StoryEngine.explain must not mutate explanation_language or last_explained_index,
+    #    even when a new paragraph is appended concurrently while the LLM call is in flight.
+    eng = StoryEngine()
+    sid = "concurrency-explain-01"
+    await eng.append_paragraph(sid, "Ravi carried a lantern.")
+
+    llm_started = asyncio.Event()
+    release_llm = asyncio.Event()
+
+    async def slow_failing_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+        llm_started.set()
+        await release_llm.wait()
+        raise RuntimeError("simulated upstream failure")
+
+    explain_task = asyncio.create_task(
+        eng.explain(sid, slow_failing_llm, explanation_language="ta-IN")
+    )
+    await asyncio.wait_for(llm_started.wait(), timeout=1.0)
+    await asyncio.wait_for(
+        eng.append_paragraph(sid, "Meera waited near the gate."),
+        timeout=1.0,
+    )
+    release_llm.set()
+    rec = await explain_task
+    sess = eng.get_session(sid)
+    cr05_explain_ok = (
+        rec.recovered_from_error is True
+        and rec.explanation_language == "hi-IN"
+        and sess.explanation_language == "hi-IN"
+        and sess.last_explained_index == 0
+        and sess.read_paragraphs == ["Ravi carried a lantern.", "Meera waited near the gate."]
+    )
+
+    # Also verify explain(new_text=...) failure leaves state untouched.
+    async def immediate_fail_llm(sys_p: str, usr: str, name: str, schema: dict, model: type):
+        raise RuntimeError("simulated failure")
+
+    rec_new = await eng.explain(
+        sid,
+        immediate_fail_llm,
+        new_text="Unsaved line.",
+        explanation_language="mr-IN",
+    )
+    cr05_new_text_ok = (
+        rec_new.recovered_from_error is True
+        and sess.explanation_language == "hi-IN"
+        and sess.last_explained_index == 0
+        and sess.read_paragraphs == ["Ravi carried a lantern.", "Meera waited near the gate."]
+    )
+
+    # 2. CR-06: Overlapping SaarasRealtimeProxy.update_keyterms calls with identical keyterms
+    #    send a live `config.update` over the SAME upstream socket (no reconnect, no flicker).
+    class _FakeWs:
+        def __init__(self) -> None:
+            self._closed = asyncio.Event()
+            self.sent: list[str] = []
+
+        async def send(self, payload: str) -> None:
+            self.sent.append(payload)
+
+        async def close(self) -> None:
+            self._closed.set()
+
+        def __aiter__(self):
+            return self._iter_msgs()
+
+        async def _iter_msgs(self):
+            await self._closed.wait()
+            if False:
+                yield ""
+
+    connect_calls = 0
+
+    async def fake_ws_connect(url: str, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        await asyncio.sleep(0.05)
+        return _FakeWs()
+
+    async def noop_emit(event) -> None:
+        return None
+
+    with patch.object(sarvam_client, "ws_connect", fake_ws_connect):
+        proxy = sarvam_client.SaarasRealtimeProxy(
+            api_key="test-key",
+            emit_event=noop_emit,
+        )
+        initial_ok = await proxy.connect()
+        first_task = proxy._reader_task
+        r1, r2 = await asyncio.gather(
+            proxy.update_keyterms(["Raavi"]),
+            proxy.update_keyterms(["Raavi"]),
+        )
+        second_task = proxy._reader_task
+        sent_payloads = list(proxy._ws.sent) if proxy._ws is not None else []
+        config_updates = [
+            json.loads(p) for p in sent_payloads if '"config.update"' in p
+        ]
+        reconnect_ok = (
+            initial_ok
+            and r1
+            and r2
+            and connect_calls == 1
+            and len(config_updates) == 1
+            and config_updates[0].get("event") == "config.update"
+            and "Raavi" in config_updates[0].get("keyterms", "")
+            and first_task is second_task
+            and second_task is not None
+            and not second_task.done()
+        )
+        await proxy.close()
+        close_ok = proxy._reader_task is None and second_task is not None and second_task.done()
+
+    # 3. Verify frontend single-authority keyterms sync & utterance serialization queue invariants.
+    audio_src = (FRONTEND_DIR / "src" / "hooks" / "useAudioStream.ts").read_text(encoding="utf-8")
+    machine_src = (FRONTEND_DIR / "src" / "hooks" / "usePannaMachine.ts").read_text(encoding="utf-8")
+    sync_fn_match = re.search(
+        r"const syncLocalKeyterms = useCallback\(\(terms: string\[\]\) => \{(.*?)\}, \[\]\);",
+        audio_src,
+        re.DOTALL,
+    )
+    fe_cr05_cr06_ok = (
+        sync_fn_match is not None
+        and "sanitizeKeyterms" in sync_fn_match.group(1)
+        and "sendControlMessage" not in sync_fn_match.group(1)
+        and "routeQueueRef" in machine_src
+        and "sessionGenRef" in machine_src
+        and "turnInFlightRef" in machine_src
+        and "audioRef.current?.syncLocalKeyterms(" in machine_src
+        and "audioRef.current?.updateKeyterms(" not in machine_src
+    )
+
+    ok = cr05_explain_ok and cr05_new_text_ok and reconnect_ok and close_ok and fe_cr05_cr06_ok
+    return CheckResult(
+        "CR-05/06 locking, rollback & keyterms",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"explain={cr05_explain_ok}, new_text={cr05_new_text_ok}, "
+            f"reconnects={connect_calls - 1 if connect_calls else 0} ({reconnect_ok}), "
+            f"closed_clean={close_ok}, fe={fe_cr05_cr06_ok}"
+        ),
+    )
+
+
+def _check_cr07_cr08_cr09_invariants() -> CheckResult:
+    audio_src = (FRONTEND_DIR / "src" / "hooks" / "useAudioStream.ts").read_text(encoding="utf-8")
+    machine_src = (FRONTEND_DIR / "src" / "hooks" / "usePannaMachine.ts").read_text(encoding="utf-8")
+
+    # CR-08: module-scoped WeakSet guards duplicate AudioWorklet.addModule on wake.
+    cr08_ok = (
+        "const loadedWorkletContexts = new WeakSet<AudioContext>();" in audio_src
+        and "!loadedWorkletContexts.has(audioCtx)" in audio_src
+        and "loadedWorkletContexts.add(audioCtx);" in audio_src
+    )
+
+    # CR-09: playbackTokenRef ghost-audio guard, terminal close codes, backpressure, mic error dot state.
+    cr09_ok = (
+        "const playbackTokenRef = useRef(0);" in audio_src
+        and "playbackTokenRef.current += 1;" in audio_src
+        and "const token = ++playbackTokenRef.current;" in audio_src
+        and "playbackTokenRef.current !== token" in audio_src
+        and "closeEvent.code === 1008" in audio_src
+        and "reason === 'session_timeout'" in audio_src
+        and "reason === 'client_closed'" in audio_src
+        and "socket.bufferedAmount > MAX_WS_BUFFERED_BYTES" in audio_src
+        and "onSocketTerminalClose" in audio_src
+        and "onSocketTerminalClose: handleSocketTerminalClose" in machine_src
+    )
+
+    # CR-07: startRecallFlow never speaks CLOSE_CONFIRM_PROMPTS; 11-lang recall fallback matches backend;
+    #        typed ApiError surfaces 413/429 whispers on paragraph, who_is, fix_name.
+    recall_block = re.search(
+        r"const RECALL_FALLBACK_FEEDBACK: Record<ExplanationLanguage, string> = \{(.*?)\};",
+        machine_src,
+        re.DOTALL,
+    )
+    recall_table_ok = recall_block is not None
+    if recall_block is not None:
+        block_text = recall_block.group(1)
+        for lang, msg in RECALL_FALLBACK_FEEDBACK.items():
+            if f"'{lang}': '{msg}'" not in block_text:
+                recall_table_ok = False
+                break
+
+    start_recall_match = re.search(
+        r"const startRecallFlow = useCallback\(async \(gen: number\) => \{(.*?)\n  \}, \[",
+        machine_src,
+        re.DOTALL,
+    )
+    no_close_prompt_in_recall = (
+        start_recall_match is not None
+        and "CLOSE_CONFIRM_PROMPTS" not in start_recall_match.group(1)
+        and "RECALL_START_FALLBACK_MESSAGES[lang]" in start_recall_match.group(1)
+    )
+    api_err_ok = (
+        "class ApiError extends Error" in machine_src
+        and "retryAfter" in machine_src
+        and "formatWhisperError" in machine_src
+        and "[panna:paragraph:error]" in machine_src
+        and "session_limit_exceeded" in machine_src
+        and "Could not look up that character just now." in machine_src
+        and "Could not update that name just now." in machine_src
+    )
+    cr07_ok = recall_table_ok and no_close_prompt_in_recall and api_err_ok
+
+    ok = cr08_ok and cr09_ok and cr07_ok
+    return CheckResult(
+        "CR-07/08/09 worklet, WS & fallbacks",
+        "offline",
+        "PASS" if ok else "FAIL",
+        f"cr08={cr08_ok}, cr09={cr09_ok}, cr07_table={recall_table_ok}, cr07_recall={no_close_prompt_in_recall}, cr07_err={api_err_ok}",
+    )
+
+
+def _check_phase4_perimeter_and_pooling() -> CheckResult:
+    """CR-03/CR-12: WS Origin/rate-limit, CSP, TTS chunk cost, ASGI headers, settings cache."""
+    backend_main.rate_limiter.reset()
+    backend_main._ws_connections_global = 0
+    backend_main._ws_connections_by_ip.clear()
+    client = TestClient(backend_main.app)
+
+    # 1. Pure ASGI SecurityHeadersMiddleware emits all headers on HTTP responses.
+    health = client.get("/api/health")
+    csp = health.headers.get("Content-Security-Policy", "")
+    headers_ok = (
+        health.status_code == 200
+        and "X-Frame-Options" in health.headers
+        and health.headers.get("X-Frame-Options") == "DENY"
+        and health.headers.get("X-Content-Type-Options") == "nosniff"
+        and "microphone=(self)" in health.headers.get("Permissions-Policy", "")
+        and health.headers.get("Referrer-Policy") == "no-referrer"
+        and "connect-src 'self'" in csp
+        and "ws:" not in csp.split("connect-src", 1)[1].split(";", 1)[0].split()
+        and "wss:" not in csp.split("connect-src", 1)[1].split(";", 1)[0].split()
+    )
+
+    # 2. CSP builder: production has no bare ws:/wss: wildcards; dev appends configured WS origins.
+    prod_settings = sarvam_client.BackendSettings(
+        sarvam_api_key="test-key",
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["https://panna.example.com"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+        env="production",
+    )
+    dev_settings = sarvam_client.BackendSettings(
+        sarvam_api_key="test-key",
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+        env="development",
+    )
+    prod_csp = backend_main.build_content_security_policy(prod_settings)
+    dev_csp = backend_main.build_content_security_policy(dev_settings)
+    prod_connect = prod_csp.split("connect-src", 1)[1].split(";", 1)[0].strip()
+    dev_connect = dev_csp.split("connect-src", 1)[1].split(";", 1)[0].strip()
+    csp_ok = (
+        prod_connect == "'self'"
+        and "ws:" not in prod_connect.split()
+        and "wss:" not in prod_connect.split()
+        and "ws://localhost:5173" in dev_connect
+        and "ws://127.0.0.1:5173" in dev_connect
+        and "ws:" not in dev_connect.split()
+    )
+
+    # 3. Missing Origin rejected with 1008 in production, allowed in dev.
+    class _NoopProxy:
+        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+            pass
+
+        async def connect(self) -> bool:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    prod_missing_rejected = False
+    with (
+        patch.object(backend_main, "load_settings", return_value=prod_settings),
+        patch.object(backend_main, "SaarasRealtimeProxy", _NoopProxy),
+    ):
+        try:
+            with client.websocket_connect("/ws/stt"):
+                pass
+        except WebSocketDisconnect as exc:
+            prod_missing_rejected = exc.code == 1008
+
+    dev_missing_allowed = False
+    with (
+        patch.object(backend_main, "load_settings", return_value=dev_settings),
+        patch.object(backend_main, "SaarasRealtimeProxy", _NoopProxy),
+        client.websocket_connect("/ws/stt") as ws,
+    ):
+        ws.send_json({"type": "init", "session_id": "ws-dev-no-origin-01"})
+        ws.send_json({"type": "ping"})
+        dev_missing_allowed = ws.receive_json().get("type") == "pong"
+
+    # 4. WS handshake rate limit triggers cleanly under rapid connect/disconnect loops.
+    backend_main.rate_limiter.reset()
+    backend_main._ws_connections_global = 0
+    backend_main._ws_connections_by_ip.clear()
+    ws_handshake_limited = False
+    with (
+        patch.object(backend_main, "load_settings", return_value=dev_settings),
+        patch.object(backend_main, "SaarasRealtimeProxy", _NoopProxy),
+    ):
+        for _ in range(backend_main.RATE_LIMIT_WS_HANDSHAKE_PER_IP):
+            with client.websocket_connect("/ws/stt") as ws:
+                ws.send_json({"type": "init", "session_id": "ws-handshake-loop-01"})
+                ws.send_json({"type": "ping"})
+                ws.receive_json()
+        try:
+            with client.websocket_connect("/ws/stt"):
+                pass
+        except WebSocketDisconnect as exc:
+            ws_handshake_limited = exc.code == 1008 and exc.reason == "rate_limited"
+
+    # 5. TTS chunk-weighted rate limiting: one 5000-char request costs 3 tokens.
+    backend_main.rate_limiter.reset()
+    tts_settings = sarvam_client.BackendSettings(
+        sarvam_api_key=None,
+        sarvam_stt_model="saaras:v4",
+        sarvam_prism_model="sarvam-prism",
+        sarvam_llm_model="sarvam-105b",
+        intent_confidence_threshold=0.7,
+        cors_origins=["http://localhost:5173"],
+        sleep_timeout_seconds=120,
+        env_file_exists=False,
+        rate_limit_tts_per_ip=2,
+        rate_limit_tts_global=10,
+    )
+    long_text = ("Sentence one. " * 400)[:5000]
+    assert len(sarvam_client._split_tts_chunks(long_text)) == 3
+    with patch.object(backend_main, "load_settings", return_value=tts_settings):
+        r_tts = client.post("/api/tts", json={"text": long_text, "language_code": "hi-IN"})
+    tts_cost_ok = r_tts.status_code == 429 and r_tts.json()["detail"]["code"] == "rate_limited"
+
+    # 6. Settings cache returns same object until cleared.
+    sarvam_client.clear_settings_cache()
+    first = sarvam_client.load_settings()
+    second = sarvam_client.load_settings()
+    cache_ok = first is second
+    sarvam_client.clear_settings_cache()
+    third = sarvam_client.load_settings()
+    cache_clear_ok = third is not first
+
+    backend_main.rate_limiter.reset()
+    backend_main._ws_connections_global = 0
+    backend_main._ws_connections_by_ip.clear()
+    backend_main.story_engine._sessions.clear()
+
+    ok = (
+        headers_ok
+        and csp_ok
+        and prod_missing_rejected
+        and dev_missing_allowed
+        and ws_handshake_limited
+        and tts_cost_ok
+        and cache_ok
+        and cache_clear_ok
+    )
+    return CheckResult(
+        "CR-03/12 WS/CSP/TTS/ASGI/cache",
+        "offline",
+        "PASS" if ok else "FAIL",
+        (
+            f"headers={headers_ok}, csp={csp_ok}, prod_no_origin={prod_missing_rejected}, "
+            f"dev_no_origin={dev_missing_allowed}, ws_rl={ws_handshake_limited}, "
+            f"tts_cost={tts_cost_ok}, cache={cache_ok}, cache_clear={cache_clear_ok}"
+        ),
     )
 
 
@@ -1096,10 +1644,10 @@ async def _check_live_prism_eval(api_key: str, model: str, threshold: float) -> 
     )
     results.append(
         CheckResult(
-            "eval_prism >= 36/40 & 0 false closes",
+            f"eval_prism >= 36/{len(eval_prism.EVAL_CASES)} & 0 false closes",
             "live",
             "PASS" if (correct >= 36 and false_closes == 0) else "FAIL",
-            f"score={correct}/40, false_closes={false_closes}",
+            f"score={correct}/{len(eval_prism.EVAL_CASES)}, false_closes={false_closes}",
         )
     )
     return results
@@ -1142,7 +1690,7 @@ async def _check_live_11_languages(api_key: str, llm_model: str) -> CheckResult:
             if len(wav) <= 44:
                 raise ValueError("empty wav output")
             passed_langs.append(lang)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - live check records per-language failures
             failed_langs.append(f"{lang}:{type(exc).__name__}")
 
     if failed_langs:
@@ -1181,13 +1729,17 @@ async def _run_all() -> int:
         await _check_dialogue_and_language_offline(),
         await _check_11_langs_contract_offline(),
         await _check_resilience_offline(),
-        _check_unknown_session_no_alloc(),
+        await _check_unknown_session_no_alloc(),
         _check_session_lru_and_ttl_eviction(),
         await _check_per_session_caps_and_http_413(),
         _check_regex_override_backslash_safety(),
         _check_http_rate_limit_and_proxy_trust(),
         _check_ws_origin_caps_and_controls(),
         _check_session_id_isolation(),
+        await _check_cr02_session_dos_gaps(),
+        await _check_cr05_cr06_concurrency(),
+        _check_cr07_cr08_cr09_invariants(),
+        _check_phase4_perimeter_and_pooling(),
     ]
 
     # Run offline eval_prism schema check as well.
@@ -1195,14 +1747,14 @@ async def _run_all() -> int:
         rc = eval_prism.run_dry_run_checks(settings.intent_confidence_threshold)
         results.append(
             CheckResult(
-                "eval_prism 40-case dataset & schema",
+                "eval_prism 41-case dataset & schema",
                 "offline",
                 "PASS" if rc == 0 else "FAIL",
-                "40 unique cases, 10 adversarial, od-IN verified",
+                "41 unique cases, 10 adversarial, od-IN verified",
             )
         )
-    except Exception as exc:
-        results.append(CheckResult("eval_prism 40-case dataset & schema", "offline", "FAIL", str(exc)))
+    except Exception as exc:  # noqa: BLE001 - acceptance matrix records check failure
+        results.append(CheckResult("eval_prism 41-case dataset & schema", "offline", "FAIL", str(exc)))
 
     if settings.has_api_key and settings.sarvam_api_key:
         results.extend(

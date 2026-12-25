@@ -93,16 +93,18 @@ EVAL_CASES: tuple[EvalCase, ...] = (
     # ---- Close requests (`close`) ----
     EvalCase(39, "Hinglish", "Bas, aaj ke liye itna.", ("The stars appeared above the hill.",), 2400, "READING", "close"),
     EvalCase(40, "EN", "Close the book, I am done for today.", ("The lantern went out slowly.",), 2600, "READING", "close"),
+    # ---- Word meaning requests (`define_word`) ----
+    EvalCase(41, "Hinglish", "Lantern ka matlab kya hai?", ("Ravi held a small lantern in the fog.",), 1700, "READING", "define_word"),
 )
 
 
 def run_dry_run_checks(threshold: float) -> int:
     """Verify dataset integrity, strict Prism payloads, and threshold fallback logic offline."""
     print(f"DRY RUN — Dataset & Prism Schema Verification (threshold={threshold:.2f})")
-    assert len(EVAL_CASES) == 40, f"Expected 40 eval cases, got {len(EVAL_CASES)}"
+    assert len(EVAL_CASES) == 41, f"Expected 41 eval cases, got {len(EVAL_CASES)}"
 
     seen_sentences = {case.current_sentence for case in EVAL_CASES}
-    assert len(seen_sentences) == 40, "All 40 eval sentences must be unique"
+    assert len(seen_sentences) == 41, "All 41 eval sentences must be unique"
 
     represented = {case.expected_intent for case in EVAL_CASES}
     assert represented == set(ALLOWED_INTENTS), f"Missing intents: {set(ALLOWED_INTENTS) - represented}"
@@ -199,6 +201,7 @@ async def run_live_eval(api_key: str, model: str, threshold: float) -> int:
     false_closes = 0
     adversarial_total = 0
     adversarial_ok = 0
+    conf_by_lang: dict[str, list[float]] = {}
 
     for case in EVAL_CASES:
         result = await classify_intent(
@@ -225,6 +228,7 @@ async def run_live_eval(api_key: str, model: str, threshold: float) -> int:
             adversarial_total += 1
             if intent_ok:
                 adversarial_ok += 1
+        conf_by_lang.setdefault(case.language_tag, []).append(result.confidence)
 
         note = ""
         if case.expected_language is not None:
@@ -242,9 +246,14 @@ async def run_live_eval(api_key: str, model: str, threshold: float) -> int:
         )
 
     print("-" * 92)
-    print(f"Overall accuracy: {correct}/{len(EVAL_CASES)} (target >= 36/40)")
+    print(f"Overall accuracy: {correct}/{len(EVAL_CASES)} (target >= 36/{len(EVAL_CASES)})")
     print(f"Adversarial story accuracy: {adversarial_ok}/{adversarial_total}")
     print(f"False closes: {false_closes} (target == 0)")
+    print("Confidence distribution by language tag:")
+    for lang_tag in sorted(conf_by_lang):
+        vals = conf_by_lang[lang_tag]
+        avg = sum(vals) / len(vals)
+        print(f"  {lang_tag:<8} n={len(vals):>2} avg={avg:.2f} min={min(vals):.2f} max={max(vals):.2f}")
 
     return 0 if correct >= 36 and false_closes == 0 else 1
 
@@ -268,7 +277,7 @@ def main() -> int:
                 threshold=settings.intent_confidence_threshold,
             )
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - CLI top-level error boundary
         print(f"ERROR during live eval: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 

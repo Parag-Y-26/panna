@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -52,6 +52,7 @@ IntentName = Literal[
     "change_language",
     "who_is",
     "fix_name",
+    "define_word",
     "pause",
     "resume",
     "close",
@@ -62,7 +63,7 @@ AppStateName = Literal["READING", "PAUSED", "SPEAKING", "CONFIRM_CLOSE", "RECALL
 
 def utc_now_iso() -> str:
     """Return the current UTC time as an ISO-8601 string."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def sanitize_keyterms(raw_terms: Iterable[str]) -> list[str]:
@@ -141,7 +142,7 @@ class KeytermsControl(BaseModel):
     @classmethod
     def _validate_and_sanitize_keyterms(cls, value: object) -> list[str]:
         if not isinstance(value, list):
-            raise ValueError("keyterms must be a list of strings")
+            raise TypeError("keyterms must be a list of strings")
         str_items = [item for item in value if isinstance(item, str)]
         if len(str_items) != len(value):
             raise ValueError("keyterms entries must be strings")
@@ -167,7 +168,7 @@ class InitControl(BaseModel):
         if value is None:
             return []
         if not isinstance(value, list):
-            raise ValueError("keyterms must be a list of strings")
+            raise TypeError("keyterms must be a list of strings")
         str_items = [item for item in value if isinstance(item, str)]
         if len(str_items) != len(value):
             raise ValueError("keyterms entries must be strings")
@@ -415,6 +416,7 @@ class StoryFixNameResponse(BaseModel):
     locked_name_overrides: dict[str, str]
     keyterms: list[str]
     pushed_to_stt: bool
+    pronunciation_hint: str | None = None
 
 
 class StoryStateResponse(BaseModel):
@@ -428,6 +430,22 @@ class StoryStateResponse(BaseModel):
     story_graph: StoryGraph
     locked_name_overrides: dict[str, str]
     keyterms: list[str]
+
+
+class StoryRestoreRequest(BaseModel):
+    """Rehydrate a backend session from the client's saved text-only chapter state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
+    explanation_language: ExplanationLanguage = "hi-IN"
+    read_paragraphs: list[str] = Field(default_factory=list, max_length=200)
+    story_graph: StoryGraph = Field(default_factory=StoryGraph)
+    locked_name_overrides: dict[str, str] = Field(default_factory=dict)
 
 
 # ---------------- Internal LLM Strict Output Schemas ----------------
@@ -463,6 +481,7 @@ class LlmFixNameResult(BaseModel):
 
     old_name: str = Field(min_length=1, max_length=80)
     corrected_name: str = Field(min_length=1, max_length=80)
+    pronunciation_hint: str | None = Field(default=None, max_length=120)
 
 
 class LlmTranslatedCharacter(BaseModel):
@@ -506,6 +525,8 @@ class TtsRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
     language_code: ExplanationLanguage = "hi-IN"
     pace: float = Field(default=0.95, ge=0.5, le=2.0)
+    # Optional native-script phonetic hints for corrected names: {display_name: spoken_hint}.
+    pronunciation_hints: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("text")
     @classmethod
@@ -597,6 +618,35 @@ class RecallFeedbackResponse(BaseModel):
     question_index: int
     feedback: str
     is_last: bool
+    correct: bool = True
+    evidence_sentence_index: int | None = None
+    recovered_from_error: bool = False
+
+
+class DefineWordRequest(BaseModel):
+    """Request body for POST /api/story/define-word."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(
+        min_length=SESSION_ID_MIN_LENGTH,
+        max_length=SESSION_ID_MAX_LENGTH,
+        pattern=SESSION_ID_REGEX,
+    )
+    word: str = Field(min_length=1, max_length=120)
+    utterance: str | None = Field(default=None, max_length=1000)
+
+
+class DefineWordResponse(BaseModel):
+    """Spoken word-meaning response grounded only in the sentence just read aloud."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    word: str
+    meaning: str
+    explanation_language: ExplanationLanguage
+    translated_meaning: str | None = None
     recovered_from_error: bool = False
 
 
@@ -627,3 +677,13 @@ class LlmRecallFeedback(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     feedback: str = Field(min_length=1, max_length=400)
+    correct: bool = True
+    evidence_sentence_index: int | None = None
+
+
+class LlmWordMeaning(BaseModel):
+    """Validated JSON structure returned by Sarvam-105B for a contextual word meaning."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    meaning: str = Field(min_length=1, max_length=600)
