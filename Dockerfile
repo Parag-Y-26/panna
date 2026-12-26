@@ -19,7 +19,7 @@ RUN groupadd --system panna && useradd --system --gid panna --create-home panna
 COPY backend/requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
 
-COPY backend/main.py backend/sarvam_client.py backend/schemas.py backend/story_engine.py ./
+COPY backend/config.py backend/main.py backend/sarvam_client.py backend/schemas.py backend/story_engine.py ./
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
 RUN chown -R panna:panna /app
