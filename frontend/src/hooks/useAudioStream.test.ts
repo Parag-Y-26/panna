@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PcmDownsampler, sanitizeKeyterms, silenceAudioElement } from './useAudioStream';
+import {
+  PcmDownsampler,
+  parseServerEvent,
+  sanitizeKeyterms,
+  silenceAudioElement,
+} from './useAudioStream';
 
 describe('sanitizeKeyterms', () => {
   it('deduplicates case-insensitively and preserves first casing', () => {
@@ -63,5 +68,58 @@ describe('silenceAudioElement (barge-in cleanup)', () => {
 
   it('is a safe no-op for null', () => {
     expect(() => silenceAudioElement(null)).not.toThrow();
+  });
+});
+
+describe('parseServerEvent', () => {
+  it('parses detected language_code and language_probability on transcript events', () => {
+    const event = parseServerEvent(
+      JSON.stringify({
+        type: 'final',
+        text: 'नमस्ते',
+        pause_ms: 420,
+        language_code: 'hi-IN',
+        language_probability: 0.94,
+        timestamp: '2026-12-25T00:00:00Z',
+      })
+    );
+    expect(event).toEqual({
+      type: 'final',
+      text: 'नमस्ते',
+      pause_ms: 420,
+      language_code: 'hi-IN',
+      language_probability: 0.94,
+      timestamp: '2026-12-25T00:00:00Z',
+    });
+  });
+
+  it('accepts legacy language/language_confidence fields and clamps probability', () => {
+    const event = parseServerEvent(
+      JSON.stringify({
+        type: 'partial',
+        text: 'ନମ',
+        pause_ms: 0,
+        language: 'od-IN',
+        language_confidence: 1.4,
+        timestamp: '2026-12-25T00:00:00Z',
+      })
+    );
+    expect(event).toMatchObject({
+      type: 'partial',
+      language_code: 'od-IN',
+      language_probability: 1,
+    });
+  });
+
+  it('defaults language metadata to null when absent', () => {
+    const event = parseServerEvent(
+      JSON.stringify({
+        type: 'final',
+        text: 'Hello.',
+        pause_ms: 0,
+        timestamp: '2026-12-25T00:00:00Z',
+      })
+    );
+    expect(event).toMatchObject({ language_code: null, language_probability: null });
   });
 });

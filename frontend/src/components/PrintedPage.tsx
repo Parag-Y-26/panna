@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { DotState, ExplanationLanguage, StoryGraph, TranscriptLine } from '../types/panna';
-import { collectCanonicalNames, segmentLineByNames } from '../lib/nameUnderline';
+import type {
+  DotState,
+  ExplanationLanguage,
+  StoryGraph,
+  TranscriptLine,
+  WordNote,
+} from '../types/panna';
+import { collectCanonicalNames } from '../lib/nameUnderline';
+import { segmentLineForWord } from '../lib/wordHighlight';
+import { toHtmlLang } from '../lib/languageCodes';
 import { splitPartialText } from '../lib/partialText';
 import { ensurePretextFonts, layoutAroundObstacle } from '../lib/pretextLayout';
 
@@ -82,8 +90,10 @@ interface PrintedPageProps {
   explanationLanguage: ExplanationLanguage;
   connectionNotice: string | null;
   evidenceLineId?: string | null;
+  wordNote?: WordNote | null;
   storyGraph?: StoryGraph;
   lockedNameOverrides?: Record<string, string>;
+  pageNumber?: number;
   onWake: () => void;
 }
 
@@ -107,12 +117,15 @@ export function PrintedPage({
   explanationLanguage,
   connectionNotice,
   evidenceLineId = null,
+  wordNote = null,
   storyGraph,
   lockedNameOverrides = {},
+  pageNumber = 1,
   onWake,
 }: PrintedPageProps) {
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const evidenceRef = useRef<HTMLSpanElement | null>(null);
+  const wordRef = useRef<HTMLSpanElement | null>(null);
   const partialPrevRef = useRef<string>('');
   const [liftedName, setLiftedName] = useState<string | null>(null);
   const prefaceExamples =
@@ -151,7 +164,7 @@ export function PrintedPage({
   // Keep <html lang> synchronized so Intl.Segmenter / Pretext use the right script rules.
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.documentElement.lang = explanationLanguage;
+      document.documentElement.lang = toHtmlLang(explanationLanguage);
     }
   }, [explanationLanguage]);
 
@@ -192,6 +205,12 @@ export function PrintedPage({
       evidenceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [evidenceLineId]);
+
+  useEffect(() => {
+    if (wordNote) {
+      wordRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [wordNote]);
 
   useEffect(() => {
     if (!hasSpeech) {
@@ -249,6 +268,9 @@ export function PrintedPage({
         onKeyDown={handleKeyDown}
       >
         <div className="printed-page__column">
+          <p className="printed-page__page-number" aria-label={`Page ${pageNumber}`}>
+            {pageNumber}
+          </p>
           {!hasSpeech ? (
             <section className="printed-page__preface" aria-label="Example voice phrases">
               <p className="printed-page__preface-intro">
@@ -287,32 +309,58 @@ export function PrintedPage({
                           className={className}
                         >
                           {lineIndex > 0 ? ' ' : ''}
-                          {segmentLineByNames(line.text, canonicalNames).map((segment, segIndex) =>
-                            segment.isName ? (
-                              <span
-                                key={`${line.id}-seg-${segIndex}`}
-                                className="printed-page__name"
-                                role="button"
-                                tabIndex={0}
-                                aria-label={`Show who ${segment.text} is`}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  handleNameClick(segment.text);
-                                }}
-                                onKeyDown={(event) => {
-                                  if (event.key === 'Enter' || event.key === ' ') {
-                                    event.preventDefault();
+                          {segmentLineForWord(
+                            line.text,
+                            canonicalNames,
+                            wordNote && (wordNote.lineId === line.id || wordNote.lineId === null)
+                              ? wordNote.word
+                              : null
+                          ).map((segment, segIndex) => {
+                            const isHighlighted =
+                              segment.isWord &&
+                              wordNote !== null &&
+                              (wordNote.lineId === line.id || wordNote.lineId === null);
+                            const wordClass = isHighlighted
+                              ? 'printed-page__word printed-page__word--highlighted'
+                              : 'printed-page__word';
+                            if (segment.isName) {
+                              return (
+                                <span
+                                  key={`${line.id}-seg-${segIndex}`}
+                                  ref={isHighlighted ? wordRef : undefined}
+                                  className={`printed-page__name ${wordClass}`}
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label={`Show who ${segment.text} is`}
+                                  onClick={(event) => {
                                     event.stopPropagation();
                                     handleNameClick(segment.text);
-                                  }
-                                }}
-                              >
-                                {segment.text}
-                              </span>
-                            ) : (
-                              <span key={`${line.id}-seg-${segIndex}`}>{segment.text}</span>
-                            )
-                          )}
+                                  }}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter' || event.key === ' ') {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      handleNameClick(segment.text);
+                                    }
+                                  }}
+                                >
+                                  {segment.text}
+                                </span>
+                              );
+                            }
+                            if (segment.isWord) {
+                              return (
+                                <span
+                                  key={`${line.id}-seg-${segIndex}`}
+                                  ref={isHighlighted ? wordRef : undefined}
+                                  className={wordClass}
+                                >
+                                  {segment.text}
+                                </span>
+                              );
+                            }
+                            return <span key={`${line.id}-seg-${segIndex}`}>{segment.text}</span>;
+                          })}
                         </span>
                       );
                     })}
@@ -349,6 +397,19 @@ export function PrintedPage({
               ) : null}
             </article>
           )}
+
+          {wordNote ? (
+            <aside
+              className="printed-page__sticky-note"
+              role="note"
+              aria-label={`Meaning of ${wordNote.word}`}
+              lang={toHtmlLang(wordNote.language)}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <p className="printed-page__sticky-word">{wordNote.word}</p>
+              <p className="printed-page__sticky-meaning">{wordNote.meaning}</p>
+            </aside>
+          ) : null}
 
           {liftedCharacter ? (
             <aside

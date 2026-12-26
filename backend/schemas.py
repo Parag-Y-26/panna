@@ -7,12 +7,15 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 MAX_KEYTERMS = 50
 MAX_KEYTERM_LENGTH = 64
 MAX_ACTIVE_CHARACTERS = 8
 MAX_SUMMARY_LINES = 3
 MAX_RELATIONSHIP_WORDS = 3
+MAX_SCENE_KEY_OBJECTS = 5
+MAX_SCENE_KEY_OBJECT_LENGTH = 40
 SESSION_ID_MIN_LENGTH = 16
 SESSION_ID_MAX_LENGTH = 128
 SESSION_ID_REGEX = r"^[A-Za-z0-9_-]{16,128}$"
@@ -53,6 +56,8 @@ IntentName = Literal[
     "who_is",
     "fix_name",
     "define_word",
+    "create_page",
+    "go_to_index",
     "pause",
     "resume",
     "close",
@@ -135,6 +140,8 @@ class TranscriptEvent(BaseModel):
     type: Literal["partial", "final"]
     text: str
     pause_ms: int = Field(ge=0)
+    language_code: str | None = None
+    language_probability: float | None = Field(default=None, ge=0.0, le=1.0)
     timestamp: str = Field(default_factory=utc_now_iso)
 
 
@@ -167,6 +174,7 @@ class KeytermsControl(BaseModel):
 
     type: Literal["update_keyterms"]
     keyterms: list[str]
+    language_code: str | None = Field(default=None, max_length=16)
 
     @field_validator("keyterms", mode="before")
     @classmethod
@@ -177,6 +185,16 @@ class KeytermsControl(BaseModel):
         if len(str_items) != len(value):
             raise ValueError("keyterms entries must be strings")
         return sanitize_keyterms(str_items)
+
+
+class SttConfigControl(BaseModel):
+    """Client control frame requesting a mid-session saaras:v4 config.update."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["update_stt_config"]
+    language_code: str | None = Field(default=None, max_length=16)
+    mode: Literal["codemix", "transcribe"] | None = None
 
 
 class InitControl(BaseModel):
@@ -191,6 +209,8 @@ class InitControl(BaseModel):
         pattern=SESSION_ID_REGEX,
     )
     keyterms: list[str] = Field(default_factory=list)
+    language_code: str | None = Field(default=None, max_length=16)
+    mode: Literal["codemix", "transcribe"] | None = None
 
     @field_validator("keyterms", mode="before")
     @classmethod
@@ -228,9 +248,12 @@ class IntentRequest(BaseModel):
     )
     current_sentence: str = Field(min_length=1, max_length=2000)
     previous_two_sentences: list[str] = Field(default_factory=list, max_length=2)
+    recent_context: list[str] = Field(default_factory=list, max_length=10)
     pause_ms: int = Field(default=0, ge=0)
     app_state: AppStateName = "READING"
     known_characters: list[str] | None = Field(default=None, max_length=32)
+    detected_language: str | None = Field(default=None, max_length=16)
+    language_probability: float | None = Field(default=None, ge=0.0, le=1.0)
     companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
 
     @field_validator("companion_name", mode="before")
@@ -251,6 +274,11 @@ class IntentRequest(BaseModel):
     def _strip_previous_sentences(cls, value: list[str]) -> list[str]:
         return [item.strip()[:2000] for item in value if isinstance(item, str) and item.strip()][-2:]
 
+    @field_validator("recent_context")
+    @classmethod
+    def _strip_recent_context(cls, value: list[str]) -> list[str]:
+        return [item.strip()[:500] for item in value if isinstance(item, str) and item.strip()][-3:]
+
 
 class IntentResponse(BaseModel):
     """Response body for POST /api/intent."""
@@ -268,10 +296,40 @@ class IntentResponse(BaseModel):
     target_character: str | None = None
     target_character_id: str | None = None
     target_character_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
-    panna_mentioned: bool = False
+    detected_language: str | None = None
+    language_probability: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 # ---------------- Phase 2: Incremental Story Engine ----------------
+
+
+class SceneContext(BaseModel):
+    """Lightweight grounding context for the current scene."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    location: str | None = Field(default=None, max_length=80)
+    mood_or_time: str | None = Field(default=None, max_length=80)
+    key_objects: list[str] = Field(default_factory=list, max_length=MAX_SCENE_KEY_OBJECTS)
+
+    @field_validator("key_objects", mode="before")
+    @classmethod
+    def _validate_key_objects(cls, value: object) -> list[str]:
+        if not isinstance(value, list):
+            raise PydanticCustomError("list_type", "key_objects must be a list of strings")
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise PydanticCustomError("string_type", "key_objects entries must be strings")
+            trimmed = item.strip()
+            if not trimmed:
+                continue
+            if len(trimmed) > MAX_SCENE_KEY_OBJECT_LENGTH:
+                raise ValueError(
+                    f"key_objects entries must be at most {MAX_SCENE_KEY_OBJECT_LENGTH} characters"
+                )
+            cleaned.append(trimmed)
+        return cleaned
 
 
 class StoryCharacter(BaseModel):
@@ -284,6 +342,8 @@ class StoryCharacter(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     uncertain: bool = False
     short_bio: str = Field(default="", max_length=280)
+    scene_location: str | None = Field(default=None, max_length=80)
+    evidence_sentence_ids: list[str] = Field(default_factory=list)
 
 
 class StoryRelationship(BaseModel):
@@ -294,6 +354,19 @@ class StoryRelationship(BaseModel):
     source: str = Field(alias="from", min_length=1, max_length=64)
     target: str = Field(alias="to", min_length=1, max_length=64)
     label: str = Field(min_length=1, max_length=64)
+    status: Literal["explicit", "inferred"] = "explicit"
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    basis: str = Field(default="", max_length=120)
+    evidence_sentence_ids: list[str] = Field(default_factory=list)
+
+
+class RelationshipInvalidation(BaseModel):
+    """Reference to a previously recorded relationship edge that is now invalid."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    source: str = Field(alias="from", min_length=1, max_length=64)
+    target: str = Field(alias="to", min_length=1, max_length=64)
 
 
 class StoryGraph(BaseModel):
@@ -306,6 +379,7 @@ class StoryGraph(BaseModel):
     events: list[str] = Field(default_factory=list)
     summary_lines: list[str] = Field(default_factory=list)
     archived_character_count: int = Field(default=0, ge=0)
+    scene_context: SceneContext | None = None
 
 
 class StoryParagraphRequest(BaseModel):
@@ -513,8 +587,10 @@ class LlmStoryPatch(BaseModel):
 
     upsert_characters: list[StoryCharacter] = Field(default_factory=list)
     add_relationships: list[StoryRelationship] = Field(default_factory=list)
+    invalidate_relationships: list[RelationshipInvalidation] = Field(default_factory=list)
     add_events: list[str] = Field(default_factory=list)
     summary_lines: list[str] = Field(default_factory=list)
+    scene_context: SceneContext | None = None
 
 
 class LlmWhoIsResult(BaseModel):
@@ -556,6 +632,7 @@ class LlmTranslatedRelationship(BaseModel):
     source: str = Field(alias="from", min_length=1, max_length=64)
     target: str = Field(alias="to", min_length=1, max_length=64)
     label: str = Field(min_length=1, max_length=64)
+    basis: str = Field(default="", max_length=120)
 
 
 class LlmTranslatedGraph(BaseModel):
@@ -567,6 +644,7 @@ class LlmTranslatedGraph(BaseModel):
     relationships: list[LlmTranslatedRelationship] = Field(default_factory=list)
     events: list[str] = Field(default_factory=list)
     summary_lines: list[str] = Field(default_factory=list)
+    scene_context: SceneContext | None = None
 
 
 # ---------------- Phase 4: Bulbul TTS, Close Confirmation & Recall ----------------
@@ -700,8 +778,9 @@ class DefineWordRequest(BaseModel):
         max_length=SESSION_ID_MAX_LENGTH,
         pattern=SESSION_ID_REGEX,
     )
-    word: str = Field(min_length=1, max_length=120)
+    word: str | None = Field(default=None, max_length=120)
     utterance: str | None = Field(default=None, max_length=1000)
+    target_language: ExplanationLanguage | None = None
     companion_name: str = Field(default=DEFAULT_COMPANION_NAME, max_length=64)
 
     @field_validator("companion_name", mode="before")
@@ -719,6 +798,7 @@ class DefineWordResponse(BaseModel):
     word: str
     meaning: str
     explanation_language: ExplanationLanguage
+    sentence_id: str | None = None
     recovered_from_error: bool = False
 
 
@@ -758,4 +838,5 @@ class LlmWordMeaning(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    word: str | None = Field(default=None, max_length=120)
     meaning: str = Field(min_length=1, max_length=600)

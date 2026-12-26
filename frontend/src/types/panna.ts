@@ -1,4 +1,4 @@
-export type PannaView = 'cover' | 'flyleaf' | 'reading' | 'map';
+export type PannaView = 'cover' | 'flyleaf' | 'reading' | 'map' | 'index';
 
 export type DotState = 'listening' | 'thinking' | 'speaking' | 'paused' | 'sleeping' | 'reconnecting';
 
@@ -13,6 +13,8 @@ export type IntentName =
   | 'who_is'
   | 'fix_name'
   | 'define_word'
+  | 'create_page'
+  | 'go_to_index'
   | 'pause'
   | 'resume'
   | 'close';
@@ -40,6 +42,15 @@ export interface TranscriptLine {
   status: LineStatus;
 }
 
+export interface PageRecord {
+  id: string;
+  pageNumber: number;
+  title: string;
+  lines: TranscriptLine[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface HealthResponse {
   status: 'ok';
   has_api_key: boolean;
@@ -51,6 +62,8 @@ export interface TranscriptEvent {
   type: 'partial' | 'final';
   text: string;
   pause_ms: number;
+  language_code?: string | null;
+  language_probability?: number | null;
   timestamp: string;
 }
 
@@ -70,17 +83,24 @@ export interface ErrorEvent {
 
 export type ServerEvent = TranscriptEvent | StatusEvent | ErrorEvent;
 
+export type SttMode = 'codemix' | 'transcribe';
+
 export type ClientControlMessage =
-  | { type: 'init'; session_id: string; keyterms?: string[] }
+  | { type: 'init'; session_id: string; keyterms?: string[]; language_code?: string; mode?: SttMode }
   | { type: 'ping' }
-  | { type: 'update_keyterms'; keyterms: string[] };
+  | { type: 'update_keyterms'; keyterms: string[]; language_code?: string }
+  | { type: 'update_stt_config'; language_code?: string; mode?: SttMode };
 
 export interface IntentRequest {
   session_id: string;
   current_sentence: string;
   previous_two_sentences: string[];
+  recent_context?: string[];
   pause_ms: number;
   app_state: AppStateName;
+  companion_name?: string;
+  detected_language?: string | null;
+  language_probability?: number | null;
 }
 
 export interface IntentResponse {
@@ -95,7 +115,16 @@ export interface IntentResponse {
   target_character?: string | null;
   target_character_id?: string | null;
   target_character_confidence?: number | null;
-  panna_mentioned: boolean;
+  detected_language?: string | null;
+  language_probability?: number | null;
+}
+
+export type RelationshipStatus = 'explicit' | 'inferred';
+
+export interface SceneContext {
+  location?: string | null;
+  mood_or_time?: string | null;
+  key_objects?: string[];
 }
 
 export interface StoryCharacter {
@@ -104,12 +133,18 @@ export interface StoryCharacter {
   aliases: string[];
   uncertain: boolean;
   short_bio: string;
+  scene_location?: string | null;
+  evidence_sentence_ids?: string[];
 }
 
 export interface StoryRelationship {
   from: string;
   to: string;
   label: string;
+  status?: RelationshipStatus;
+  confidence?: number;
+  basis?: string;
+  evidence_sentence_ids?: string[];
 }
 
 export interface StoryGraph {
@@ -118,6 +153,7 @@ export interface StoryGraph {
   events: string[];
   summary_lines: string[];
   archived_character_count?: number;
+  scene_context?: SceneContext | null;
 }
 
 export interface StoryExplainResponse {
@@ -172,7 +208,16 @@ export interface DefineWordResponse {
   word: string;
   meaning: string;
   explanation_language: ExplanationLanguage;
+  sentence_id?: string | null;
   recovered_from_error?: boolean;
+}
+
+export interface WordNote {
+  word: string;
+  meaning: string;
+  language: ExplanationLanguage;
+  sentenceId: string | null;
+  lineId: string | null;
 }
 
 export interface ConfirmCloseResponse {

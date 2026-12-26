@@ -118,14 +118,15 @@ Important Sarvam BCP-47 note: **Odia uses `od-IN`** (verified from `docs.sarvam.
   - `noul` type uses `instructions` (yes/no).
   - `score` type uses `instructions` + ordered levels (2–10 levels).
 - One batched call evaluates:
-  - `intent` (`choice`): `story`, `explain`, `change_language`, `who_is`, `fix_name`, `pause`, `resume`, `return_to_reading`, `qa_start`, `qa_answer`, `open_chapter`, `new_chapter`, `close_chapter`, `confirm_yes`, `confirm_no`, `stop_qa`, `unsupported_language`.
-  - `target_language` (`choice`): all 11 supported codes + `other` + `none`.
+  - `intent` (`choice`): `story`, `explain`, `change_language`, `who_is`, `fix_name`, `define_word`, `create_page`, `go_to_index`, `pause`, `resume`, `close`.
+  - `target_language` (`choice`): all 11 supported codes + `unsupported`.
   - `target_character` (`choice`, included when characters exist): existing character IDs + `none`.
-  - `target_chapter` (`choice`, included when in `index` and chapters exist): existing chapter IDs + `new_chapter` + `none`.
-  - `qa_count` (`choice`, included when `qa_start` or `qa_ask_count`): `"1".."10"`, `"unspecified"`.
+- Semantic criteria only: `INTENT_CRITERIA` defines each intent by communicative goal, speech act, and addressee (assistant-directed vs. story prose) with no fixed trigger words or phrase lists. Instructions explicitly cover Devanagari, other Indic scripts, English, code-mixed Hinglish/Minglish, and Romanized transliteration from STT script drift.
+- Context passed in `state`: `current_sentence`, `previous_two_sentences`, `recent_context` (last 3 utterances), `pause_ms`, `app_state`, `known_characters`, `detected_language`, and `language_probability`.
 - Threshold rule:
-  - Default `INTENT_CONFIDENCE_THRESHOLD=0.7` (configurable in `.env`, tuned on 40-line eval).
-  - If top intent probability < threshold (or `close_chapter` < 0.85 extra safety guard), fall back to `story` (or stay put if in `index` / `confirming_close`).
+  - Default `INTENT_CONFIDENCE_THRESHOLD=0.7` (configurable in `.env`, tuned on the 74-case eval).
+  - If top intent probability < threshold (or `close` < 0.85 extra safety guard), fall back to `story`.
+  - `/api/intent` returns diagnostics: `intent`, `raw_intent`, `confidence`, `threshold`, `used_fallback`, `probabilities`, `target_language`, `target_character`, `detected_language`, and `language_probability`.
 
 ### 3.3 Story Understanding / Q&A / Recap — `sarvam-105b`
 - OpenAI-compatible chat completions endpoint: `POST https://api.sarvam.ai/v1/chat/completions`
@@ -162,13 +163,14 @@ Important Sarvam BCP-47 note: **Odia uses `od-IN`** (verified from `docs.sarvam.
 
 `WS /ws/stt` wire contract (validated by Pydantic v2 models in `backend/schemas.py`):
 - **Client → Server**:
-  - First frame: `InitControl` `{"type": "init", "session_id": string, "keyterms"?: string[]}` (required within 5s; invalid/missing closes with `1008 invalid_session_id`).
+  - First frame: `InitControl` `{"type": "init", "session_id": string, "keyterms"?: string[], "language_code"?: string, "mode"?: "codemix" | "transcribe"}` (required within 5s; invalid/missing closes with `1008 invalid_session_id`).
   - Binary frames: 16 kHz mono signed 16-bit PCM (little-endian).
   - JSON control frames:
     - `{"type": "ping"}`
-    - `KeytermsControl`: `{"type": "update_keyterms", "keyterms": string[]}` (sanitized: unique non-empty strings, max 50 items, max 64 chars each; throttled to one update per 2s).
+    - `KeytermsControl`: `{"type": "update_keyterms", "keyterms": string[], "language_code"?: string}` (sanitized: unique non-empty strings, max 50 items, max 64 chars each; throttled to one update per 2s).
+    - `SttConfigControl`: `{"type": "update_stt_config", "language_code"?: string, "mode"?: "codemix" | "transcribe"}` — forwarded as a `saaras:v4` `config.update` frame (applies at the next utterance boundary; `language_code: "auto"` re-arms auto-LID and resets the sticky language).
 - **Server → Client JSON events**:
-  - `TranscriptEvent`: `{"type": "partial" | "final", "text": string, "pause_ms": int, "timestamp": string}`
+  - `TranscriptEvent`: `{"type": "partial" | "final", "text": string, "pause_ms": int, "language_code"?: string, "language_probability"?: number, "timestamp": string}` (`language_code` is normalized to Panna's canonical `od-IN`; `language_probability` comes from upstream `language_confidence` when `language_code=auto`).
   - `StatusEvent`: `{"type": "status", "status": "connected" | "reconnecting" | "error", "message"?: string, "timestamp": string}`
   - `ErrorEvent`: `{"type": "error", "code": string, "message": string, "timestamp": string}` (missing `SARVAM_API_KEY` emits `code: "missing_api_key"` and closes cleanly; never fakes transcripts).
 

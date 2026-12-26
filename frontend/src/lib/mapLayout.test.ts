@@ -163,3 +163,236 @@ describe('collectNewElementKeys', () => {
     expect(fresh.has('edge:c2->c3')).toBe(true);
   });
 });
+
+describe('Phase 4 d3-force layout', () => {
+  it('is strictly deterministic across repeated calls with identical inputs', () => {
+    const characters: StoryCharacter[] = [
+      { ...makeCharacters(['Ravi'])[0], scene_location: 'Old bridge' },
+      { ...makeCharacters(['Meera'])[0], id: 'c2', scene_location: 'Old bridge' },
+      { ...makeCharacters(['Ganesh'])[0], id: 'c3', scene_location: 'Market' },
+      { ...makeCharacters(['Lakshmi'])[0], id: 'c4', scene_location: 'Temple' },
+      { ...makeCharacters(['रवि'])[0], id: 'c5', scene_location: 'Market' },
+    ];
+    const relationships: StoryRelationship[] = [
+      { from: 'c1', to: 'c2', label: 'walked together', status: 'explicit', confidence: 0.95, basis: 'Walked over bridge.' },
+      { from: 'c2', to: 'c3', label: 'possibly knows', status: 'inferred', confidence: 0.55, basis: 'Both noticed lantern.' },
+      { from: 'c3', to: 'c4', label: 'greeted warmly' },
+      { from: 'c4', to: 'c5', label: 'shared tea', status: 'inferred', confidence: 0.6, basis: 'Implied by dialogue.' },
+    ];
+
+    const first = computeStoryMapLayout(characters, relationships, { width: 900, height: 560 });
+    const second = computeStoryMapLayout(characters, relationships, { width: 900, height: 560 });
+
+    expect(
+      first.nodes.map((n) => ({ id: n.id, cx: n.cx, cy: n.cy }))
+    ).toEqual(second.nodes.map((n) => ({ id: n.id, cx: n.cx, cy: n.cy })));
+    expect(
+      first.edges.map((e) => ({
+        key: e.key,
+        labelX: e.labelX,
+        labelY: e.labelY,
+        path: e.path,
+      }))
+    ).toEqual(
+      second.edges.map((e) => ({
+        key: e.key,
+        labelX: e.labelX,
+        labelY: e.labelY,
+        path: e.path,
+      }))
+    );
+  });
+
+  for (const count of [3, 4, 5, 6, 7, 8]) {
+    for (const viewport of [
+      { name: 'desktop', width: 900, height: 560 },
+      { name: 'compact', width: 440, height: 640 },
+    ]) {
+      it(`has zero overlaps or clipping for ${count} chars (${viewport.name}) with mixed edges and scene clusters`, () => {
+        const characters = makeCharacters(INDIC_NAMES.slice(0, count)).map((char, idx) => ({
+          ...char,
+          scene_location: idx < 2 ? 'Old bridge' : idx < 4 ? 'Tea stall' : 'Riverbank',
+        }));
+        const relationships = makeRelationships(count).map((rel, idx) => ({
+          ...rel,
+          status: idx % 2 === 1 ? ('inferred' as const) : ('explicit' as const),
+          confidence: idx % 2 === 1 ? 0.55 : 1,
+          basis: idx % 2 === 1 ? 'Inferred from shared silence.' : 'Stated directly.',
+        }));
+        if (count >= 4) {
+          relationships.push({
+            from: 'c1',
+            to: `c${count}`,
+            label: 'watched closely',
+            status: 'inferred',
+            confidence: 0.45,
+            basis: 'Glanced across the square.',
+          });
+        }
+
+        const layout = computeStoryMapLayout(characters, relationships, {
+          width: viewport.width,
+          height: viewport.height,
+        });
+        const issues = findLayoutIssues(layout);
+
+        expect(issues.nodeOverlaps).toEqual([]);
+        expect(issues.labelNodeOverlaps).toEqual([]);
+        expect(issues.labelLabelOverlaps).toEqual([]);
+        expect(issues.clippedNodes).toEqual([]);
+        expect(issues.clippedLabels).toEqual([]);
+      });
+    }
+  }
+
+  it('propagates sceneLocation and relationship metadata with safe defaults', () => {
+    const characters: StoryCharacter[] = [
+      {
+        id: 'c1',
+        canonical_name: 'Ravi',
+        aliases: [],
+        uncertain: false,
+        short_bio: 'Traveler',
+        scene_location: '  Old bridge  ',
+      },
+      {
+        id: 'c2',
+        canonical_name: 'Meera',
+        aliases: [],
+        uncertain: false,
+        short_bio: 'Poet',
+        scene_location: '   ',
+      },
+      {
+        id: 'c3',
+        canonical_name: 'Ganesh',
+        aliases: [],
+        uncertain: false,
+        short_bio: 'Boatman',
+      },
+    ];
+    const relationships: StoryRelationship[] = [
+      {
+        from: 'c1',
+        to: 'c2',
+        label: 'spoke softly',
+      },
+      {
+        from: 'c2',
+        to: 'c3',
+        label: 'trusted deeply',
+        status: 'inferred',
+        confidence: 1.8,
+        basis: '  Stepped into his boat.  ',
+      },
+      {
+        from: 'c1',
+        to: 'c3',
+        label: 'watched quietly',
+        status: 'inferred',
+        confidence: -0.4,
+        basis: '',
+      },
+      {
+        from: 'c3',
+        to: 'c1',
+        label: 'nodded back',
+        status: 'explicit',
+        confidence: Number.NaN,
+      },
+    ];
+
+    const layout = computeStoryMapLayout(characters, relationships, { width: 900, height: 560 });
+    const nodeById = new Map(layout.nodes.map((n) => [n.id, n]));
+    expect(nodeById.get('c1')?.sceneLocation).toBe('Old bridge');
+    expect(nodeById.get('c2')?.sceneLocation).toBeNull();
+    expect(nodeById.get('c3')?.sceneLocation).toBeNull();
+
+    const edge1 = layout.edges.find((e) => e.from === 'c1' && e.to === 'c2')!;
+    const edge2 = layout.edges.find((e) => e.from === 'c2' && e.to === 'c3')!;
+    const edge3 = layout.edges.find((e) => e.from === 'c1' && e.to === 'c3')!;
+    const edge4 = layout.edges.find((e) => e.from === 'c3' && e.to === 'c1')!;
+
+    expect(edge1.status).toBe('explicit');
+    expect(edge1.confidence).toBe(1);
+    expect(edge1.basis).toBe('');
+
+    expect(edge2.status).toBe('inferred');
+    expect(edge2.confidence).toBe(1);
+    expect(edge2.basis).toBe('Stepped into his boat.');
+    // Inferred edge labelBox accounts for the "~ " prefix width.
+    const explicitWidthCheck = computeStoryMapLayout(
+      characters,
+      [{ from: 'c2', to: 'c3', label: 'trusted deeply', status: 'explicit' }],
+      { width: 900, height: 560 }
+    ).edges[0].labelWidth;
+    expect(edge2.labelWidth).toBeGreaterThan(explicitWidthCheck);
+
+    expect(edge3.status).toBe('inferred');
+    expect(edge3.confidence).toBe(0);
+    expect(edge3.basis).toBe('');
+
+    expect(edge4.status).toBe('explicit');
+    expect(edge4.confidence).toBe(1);
+  });
+
+  it('keeps returning characters closer to previousAnchors than unanchored positions', () => {
+    const characters = makeCharacters(['Ravi', 'Meera', 'Ganesh', 'Lakshmi', 'Arjun']);
+    const customAnchors: Record<string, { cx: number; cy: number }> = {
+      c1: { cx: 190, cy: 170 },
+      c2: { cx: 700, cy: 170 },
+      c3: { cx: 210, cy: 400 },
+      c4: { cx: 690, cy: 400 },
+    };
+    const rels = makeRelationships(5);
+
+    const anchored = computeStoryMapLayout(characters, rels, {
+      width: 900,
+      height: 560,
+      previousAnchors: customAnchors,
+    });
+    const unanchored = computeStoryMapLayout(characters, rels, {
+      width: 900,
+      height: 560,
+    });
+
+    const totalDistance = (layout: ReturnType<typeof computeStoryMapLayout>) =>
+      Object.entries(customAnchors).reduce((sum, [id, anchor]) => {
+        const node = layout.nodes.find((n) => n.id === id)!;
+        return sum + Math.hypot(node.cx - anchor.cx, node.cy - anchor.cy);
+      }, 0);
+
+    expect(totalDistance(anchored)).toBeLessThan(totalDistance(unanchored));
+    for (const [id, anchor] of Object.entries(customAnchors)) {
+      const node = anchored.nodes.find((n) => n.id === id)!;
+      expect(Math.hypot(node.cx - anchor.cx, node.cy - anchor.cy)).toBeLessThan(90);
+    }
+  });
+
+  it('pulls characters sharing a scene_location closer together than distinct scenes', () => {
+    const baseChars = makeCharacters(['Ravi', 'Meera', 'Ganesh', 'Lakshmi']);
+    // Opposite corners of the initial ellipse: c1 (top) and c3 (bottom).
+    const sameScene = baseChars.map((char) =>
+      char.id === 'c1'
+        ? { ...char, scene_location: 'Old Bridge' }
+        : char.id === 'c3'
+          ? { ...char, scene_location: 'old bridge' }
+          : { ...char, scene_location: `Room ${char.id}` }
+    );
+    const distinctScenes = baseChars.map((char) => ({
+      ...char,
+      scene_location: `Unique ${char.id}`,
+    }));
+
+    const clusteredLayout = computeStoryMapLayout(sameScene, [], { width: 900, height: 560 });
+    const separateLayout = computeStoryMapLayout(distinctScenes, [], { width: 900, height: 560 });
+
+    const dist = (layout: ReturnType<typeof computeStoryMapLayout>, aId: string, bId: string) => {
+      const a = layout.nodes.find((n) => n.id === aId)!;
+      const b = layout.nodes.find((n) => n.id === bId)!;
+      return Math.hypot(a.cx - b.cx, a.cy - b.cy);
+    };
+
+    expect(dist(clusteredLayout, 'c1', 'c3')).toBeLessThan(dist(separateLayout, 'c1', 'c3'));
+  });
+});

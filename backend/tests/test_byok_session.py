@@ -188,16 +188,16 @@ def test_companion_name_propagates_into_prism_criteria() -> None:
         app_state="READING",
         companion_name="Tara",
     )
-    assert payload["state"]["panna_mentioned"] is True
     assert "Tara" in payload["questions"]["intent"]["instructions"]
-    # Default companion name still matches the wake-word hint.
+    assert "panna_mentioned" not in payload["state"]
+    # Default companion name still appears in the instructions.
     default_payload = sarvam_client.build_prism_intent_payload(
         current_sentence="Panna, what just happened?",
         previous_two_sentences=[],
         pause_ms=0,
         app_state="READING",
     )
-    assert default_payload["state"]["panna_mentioned"] is True
+    assert "Panna" in default_payload["questions"]["intent"]["instructions"]
 
 
 @pytest.mark.asyncio
@@ -240,7 +240,7 @@ def test_cookie_round_trip_authenticates_ws_handshake() -> None:
     captured_keys: list[str] = []
 
     class _CapturingProxy:
-        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+        def __init__(self, *, api_key, emit_event, model, keyterms=None, language_code=None, mode=None) -> None:
             captured_keys.append(api_key)
 
         async def connect(self) -> bool:

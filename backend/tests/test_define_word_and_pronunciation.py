@@ -165,3 +165,92 @@ def test_define_word_endpoint_returns_meaning() -> None:
     body = response.json()
     assert body["word"] == "lantern"
     assert "lamp" in body["meaning"]
+
+
+@pytest.mark.asyncio
+async def test_define_word_returns_exact_story_spelling_and_sentence_id() -> None:
+    engine = StoryEngine()
+    sid = "define-word-locate-01"
+    await engine.append_paragraph(sid, "Ravi held a small Lantern in the fog.", sentence_id="s1")
+    await engine.append_paragraph(sid, "The lantern flickered softly.", sentence_id="s2")
+
+    async def llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
+        return LlmWordMeaning(word="lantern", meaning="A lantern is a small lamp.")
+
+    result = await engine.define_word(sid, llm, utterance="What does lantern mean?")
+    assert result.word == "lantern"
+    assert result.sentence_id == "s2"
+
+
+@pytest.mark.asyncio
+async def test_define_word_honors_requested_target_language() -> None:
+    engine = StoryEngine()
+    sid = "define-word-lang-0001"
+    await engine.append_paragraph(sid, "Ravi held a small lantern in the fog.")
+
+    captured: dict[str, str] = {}
+
+    async def llm(sys_p: str, usr: str, name: str, schema: dict, model: type, **kwargs):
+        captured["sys"] = sys_p
+        captured["usr"] = usr
+        return LlmWordMeaning(word="lantern", meaning="लालटेन एक छोटा दीपक है।")
+
+    result = await engine.define_word(
+        sid,
+        llm,
+        utterance="Lantern ka matlab Hindi mein batao.",
+        target_language="hi-IN",
+    )
+    assert result.explanation_language == "hi-IN"
+    assert "Hindi" in captured["sys"]
+    assert '"explanation_language":"hi-IN"' in captured["usr"]
+
+
+def test_parse_prism_extracts_target_language_for_define_word() -> None:
+    result = sarvam_client.parse_prism_intent_response(
+        {
+            "answers": {
+                "intent": {
+                    "type": "choice",
+                    "choice": "define_word",
+                    "confidence": 0.93,
+                    "probabilities": {"define_word": 0.93, "story": 0.07},
+                },
+                "target_language": {
+                    "type": "choice",
+                    "choice": "mr-IN",
+                    "confidence": 0.91,
+                    "probabilities": {"mr-IN": 0.91, "unsupported": 0.09},
+                },
+            }
+        },
+        current_sentence="Lantern cha matlab Marathit sang.",
+        threshold=0.7,
+    )
+    assert result.intent == "define_word"
+    assert result.target_language == "mr-IN"
+
+
+def test_parse_prism_define_word_without_language_leaves_target_none() -> None:
+    result = sarvam_client.parse_prism_intent_response(
+        {
+            "answers": {
+                "intent": {
+                    "type": "choice",
+                    "choice": "define_word",
+                    "confidence": 0.9,
+                    "probabilities": {"define_word": 0.9, "story": 0.1},
+                },
+                "target_language": {
+                    "type": "choice",
+                    "choice": "unsupported",
+                    "confidence": 0.9,
+                    "probabilities": {"unsupported": 0.9},
+                },
+            }
+        },
+        current_sentence="What does lantern mean?",
+        threshold=0.7,
+    )
+    assert result.intent == "define_word"
+    assert result.target_language is None

@@ -8,6 +8,7 @@ deterministically after every Sarvam-105B JSON response.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import time
@@ -15,10 +16,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast
 
+import networkx as nx
 from pydantic import BaseModel
 from schemas import (
     MAX_ACTIVE_CHARACTERS,
     MAX_RELATIONSHIP_WORDS,
+    MAX_SCENE_KEY_OBJECT_LENGTH,
+    MAX_SCENE_KEY_OBJECTS,
     MAX_SUMMARY_LINES,
     DefineWordResponse,
     ExplanationLanguage,
@@ -31,6 +35,7 @@ from schemas import (
     LlmWordMeaning,
     RecallFeedbackResponse,
     RecallStartResponse,
+    SceneContext,
     StoryCharacter,
     StoryExplainResponse,
     StoryFixNameResponse,
@@ -51,6 +56,8 @@ MAX_READ_PARAGRAPHS = 200
 MAX_SESSION_TEXT_CHARS = 64_000
 MAX_ALL_EVENTS = 200
 MAX_ALL_CHARACTERS = 64
+MIN_INFERRED_CONFIDENCE = 0.40
+_DIALOGUE_QUOTES = ('"', "\u201c", "\u201d", "'")
 
 
 class SessionLimitExceededError(ValueError):
@@ -112,8 +119,9 @@ RECALL_FEEDBACK_JSON_SCHEMA: dict[str, Any] = {
 WORD_MEANING_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["meaning"],
+    "required": ["word", "meaning"],
     "properties": {
+        "word": {"type": "string"},
         "meaning": {"type": "string"},
     },
 }
@@ -163,7 +171,13 @@ RECALL_NO_STORY_MESSAGES: dict[ExplanationLanguage, str] = {
 TRANSLATE_GRAPH_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["characters", "relationships", "events", "summary_lines"],
+    "required": [
+        "characters",
+        "relationships",
+        "events",
+        "summary_lines",
+        "scene_context",
+    ],
     "properties": {
         "characters": {
             "type": "array",
@@ -182,16 +196,27 @@ TRANSLATE_GRAPH_JSON_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["from", "to", "label"],
+                "required": ["from", "to", "label", "basis"],
                 "properties": {
                     "from": {"type": "string"},
                     "to": {"type": "string"},
                     "label": {"type": "string"},
+                    "basis": {"type": "string"},
                 },
             },
         },
         "events": {"type": "array", "items": {"type": "string"}},
         "summary_lines": {"type": "array", "items": {"type": "string"}},
+        "scene_context": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["location", "mood_or_time", "key_objects"],
+            "properties": {
+                "location": {"type": ["string", "null"]},
+                "mood_or_time": {"type": ["string", "null"]},
+                "key_objects": {"type": "array", "items": {"type": "string"}},
+            },
+        },
     },
 }
 
@@ -226,6 +251,15 @@ COMMON_PRONOUNS = {
     "उसकी",
     "उसके",
     "उसे",
+    "woh",
+    "wo",
+    "usne",
+    "uska",
+    "uski",
+    "uske",
+    "unhone",
+    "yeh",
+    "ye",
     "तो",
     "ती",
     "त्याने",
@@ -235,9 +269,16 @@ COMMON_PRONOUNS = {
 }
 
 NO_SPOILER_RULES = (
-    "HARD NO-SPOILER RULE: Use ONLY facts explicitly present in the provided read_text / story_graph. "
-    "NEVER use outside knowledge of famous books, movies, authors, sequels, or endings. "
-    "NEVER invent characters, relationships, or events not stated in the read text. "
+    "1. HARD NO-SPOILER BOUNDARY: NEVER use outside knowledge of famous books, movies, authors, "
+    "sequels, or endings. Use ONLY the provided sentences and existing_story_graph. "
+    "NEVER invent events or ungrounded facts outside the read text. "
+    "2. GROUNDED IN-TEXT INFERENCE: Distinguish status='explicit' (directly stated in text, "
+    "confidence >= 0.85) from status='inferred' (plausible guess strictly from read-so-far clues "
+    "such as co-occurrence, dialogue tone, shared secrecy/conflict, shared objects, or Indian "
+    "kinship/honorific cues like ji, dada, didi, aai, baba, sahib, anna, akka; confidence 0.45-0.80). "
+    "Every inferred edge MUST include at least one valid evidence_sentence_id from the input and a "
+    "short basis phrase in the explanation language. If new text contradicts an older inferred edge, "
+    "list it in invalidate_relationships. "
     "If unsure whether two names/pronouns refer to the same person, keep them separate and set uncertain=true. "
     "Respect locked_name_overrides strictly: corrected names always win over earlier spellings. "
     "Relationship labels must be 1 to 3 words. "
@@ -248,20 +289,37 @@ NO_SPOILER_RULES = (
 STORY_EXPLAIN_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["upsert_characters", "add_relationships", "add_events", "summary_lines"],
+    "required": [
+        "upsert_characters",
+        "add_relationships",
+        "invalidate_relationships",
+        "add_events",
+        "summary_lines",
+        "scene_context",
+    ],
     "properties": {
         "upsert_characters": {
             "type": "array",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "canonical_name", "aliases", "uncertain", "short_bio"],
+                "required": [
+                    "id",
+                    "canonical_name",
+                    "aliases",
+                    "uncertain",
+                    "short_bio",
+                    "scene_location",
+                    "evidence_sentence_ids",
+                ],
                 "properties": {
                     "id": {"type": "string"},
                     "canonical_name": {"type": "string"},
                     "aliases": {"type": "array", "items": {"type": "string"}},
                     "uncertain": {"type": "boolean"},
                     "short_bio": {"type": "string"},
+                    "scene_location": {"type": ["string", "null"]},
+                    "evidence_sentence_ids": {"type": "array", "items": {"type": "string"}},
                 },
             },
         },
@@ -270,16 +328,50 @@ STORY_EXPLAIN_JSON_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["from", "to", "label"],
+                "required": [
+                    "from",
+                    "to",
+                    "label",
+                    "status",
+                    "confidence",
+                    "basis",
+                    "evidence_sentence_ids",
+                ],
                 "properties": {
                     "from": {"type": "string"},
                     "to": {"type": "string"},
                     "label": {"type": "string"},
+                    "status": {"type": "string", "enum": ["explicit", "inferred"]},
+                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "basis": {"type": "string"},
+                    "evidence_sentence_ids": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "invalidate_relationships": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["from", "to"],
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
                 },
             },
         },
         "add_events": {"type": "array", "items": {"type": "string"}},
         "summary_lines": {"type": "array", "items": {"type": "string"}},
+        "scene_context": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["location", "mood_or_time", "key_objects"],
+            "properties": {
+                "location": {"type": ["string", "null"]},
+                "mood_or_time": {"type": ["string", "null"]},
+                "key_objects": {"type": "array", "items": {"type": "string"}},
+            },
+        },
     },
 }
 
@@ -342,6 +434,25 @@ def _slice_context_for_word(sentences: list[ReadSentence], word: str) -> list[Re
             end = min(len(sentences), idx + 2)
             return sentences[start:end]
     return sentences[-3:]
+
+
+def _locate_word_in_sentences(
+    sentences: list[ReadSentence],
+    word: str,
+) -> tuple[str, str | None]:
+    """Return the exact story spelling of `word` and the latest sentence id containing it.
+
+    Falls back to the cleaned word and `None` when the word is not found verbatim.
+    """
+    needle = word.strip()
+    if not needle:
+        return "", None
+    pattern = re.compile(rf"(?<!\w){re.escape(needle)}(?!\w)", re.IGNORECASE)
+    for sentence in reversed(sentences):
+        match = pattern.search(sentence.text)
+        if match:
+            return match.group(0), sentence.id
+    return needle, None
 
 
 def _slice_context_for_character(
@@ -423,6 +534,198 @@ def _resolve_override(name: str, overrides: dict[str, str]) -> str:
     return current
 
 
+def _has_dialogue_quote(text: str) -> bool:
+    return any(quote in text for quote in _DIALOGUE_QUOTES)
+
+
+def _get_trailing_context(
+    sentences: list[ReadSentence],
+    start_index: int,
+    window: int = 2,
+) -> list[dict[str, str]]:
+    """Return up to `window` already-explained sentences immediately preceding `start_index`."""
+    if window <= 0 or start_index <= 0 or not sentences:
+        return []
+    clamped_end = min(start_index, len(sentences))
+    clamped_start = max(0, clamped_end - window)
+    return [{"id": s.id, "text": s.text} for s in sentences[clamped_start:clamped_end]]
+
+
+def _sanitize_evidence_ids(raw_ids: list[str], valid_ids: set[str]) -> list[str]:
+    """Filter evidence IDs to known session sentence IDs, preserving order and deduplicating."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_ids:
+        if not isinstance(raw, str):
+            continue
+        sid = raw.strip()
+        if not sid or sid not in valid_ids or sid in seen:
+            continue
+        seen.add(sid)
+        cleaned.append(sid)
+    return cleaned
+
+
+def _merge_unique_ids(existing_ids: list[str], new_ids: list[str]) -> list[str]:
+    """Merge two ID lists while preserving order and deduplicating."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*existing_ids, *new_ids):
+        if not isinstance(raw, str):
+            continue
+        sid = raw.strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        merged.append(sid)
+    return merged
+
+
+def _sanitize_key_objects(raw_objects: list[str], overrides: dict[str, str]) -> list[str]:
+    """Apply overrides, trim, deduplicate, and enforce SceneContext key_objects bounds."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_objects:
+        if not isinstance(raw, str):
+            continue
+        patched = _apply_text_overrides(raw.strip(), overrides)[:MAX_SCENE_KEY_OBJECT_LENGTH].strip()
+        if not patched:
+            continue
+        key = _norm(patched)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(patched)
+        if len(cleaned) >= MAX_SCENE_KEY_OBJECTS:
+            break
+    return cleaned
+
+
+def _merge_scene_context(
+    current: SceneContext | None,
+    incoming: SceneContext | None,
+    overrides: dict[str, str],
+) -> SceneContext | None:
+    """Merge non-null fields from `incoming` into `current` with override and length guards."""
+    if incoming is None:
+        return current
+    location = current.location if current is not None else None
+    mood_or_time = current.mood_or_time if current is not None else None
+    key_objects = list(current.key_objects) if current is not None else []
+
+    if incoming.location is not None:
+        cleaned_loc = _apply_text_overrides(incoming.location.strip(), overrides)[:80].strip()
+        if cleaned_loc:
+            location = cleaned_loc
+    if incoming.mood_or_time is not None:
+        cleaned_mood = _apply_text_overrides(incoming.mood_or_time.strip(), overrides)[:80].strip()
+        if cleaned_mood:
+            mood_or_time = cleaned_mood
+    if incoming.key_objects:
+        cleaned_objects = _sanitize_key_objects(incoming.key_objects, overrides)
+        if cleaned_objects:
+            key_objects = cleaned_objects
+
+    if location is None and mood_or_time is None and not key_objects:
+        return None
+    return SceneContext(location=location, mood_or_time=mood_or_time, key_objects=key_objects)
+
+
+def _find_unlinked_cooccurring_pairs(
+    session: StorySession,
+    window_sentences: int = 3,
+    max_pairs: int = 6,
+) -> list[dict[str, Any]]:
+    """Find top unlinked character pairs co-occurring within `window_sentences` via networkx."""
+    if len(session.all_characters) < 2 or not session.read_sentences:
+        return []
+    if max_pairs <= 0 or window_sentences < 0:
+        return []
+
+    graph: nx.Graph = nx.Graph()
+    char_names: dict[str, list[str]] = {}
+    for cid, char in session.all_characters.items():
+        graph.add_node(cid)
+        candidates = [char.canonical_name]
+        candidates.extend(
+            alias for alias in char.aliases if alias and _norm(alias) not in COMMON_PRONOUNS
+        )
+        char_names[cid] = [name.strip() for name in candidates if name and name.strip()]
+
+    explicit_pairs: set[tuple[str, str]] = {
+        (min(rel.source, rel.target), max(rel.source, rel.target))
+        for rel in session.all_relationships.values()
+        if rel.status == "explicit"
+    }
+
+    sentences = session.read_sentences
+    mentions_by_idx: list[list[str]] = []
+    has_quote: list[bool] = []
+    for sentence in sentences:
+        mentioned = sorted(
+            cid
+            for cid, names in char_names.items()
+            if any(_word_in_text(name, sentence.text) for name in names)
+        )
+        mentions_by_idx.append(mentioned)
+        has_quote.append(_has_dialogue_quote(sentence.text))
+
+    shared_indices: dict[tuple[str, str], set[int]] = {}
+
+    def record_pair(u: str, v: str, weight_delta: int, idx_a: int, idx_b: int) -> None:
+        if graph.has_edge(u, v):
+            graph[u][v]["weight"] += weight_delta
+        else:
+            graph.add_edge(u, v, weight=weight_delta)
+        bucket = shared_indices.setdefault((u, v), set())
+        bucket.add(idx_a)
+        bucket.add(idx_b)
+
+    total = len(sentences)
+    for i in range(total):
+        first_mentions = mentions_by_idx[i]
+        if not first_mentions:
+            continue
+        for u, v in itertools.combinations(first_mentions, 2):
+            if (u, v) in explicit_pairs:
+                continue
+            record_pair(u, v, 1, i, i)
+        max_j = min(total, i + window_sentences + 1)
+        for j in range(i + 1, max_j):
+            second_mentions = mentions_by_idx[j]
+            if not second_mentions:
+                continue
+            weight_delta = 2 if (has_quote[i] and has_quote[j]) else 1
+            seen_window_pairs: set[tuple[str, str]] = set()
+            for a in first_mentions:
+                for b in second_mentions:
+                    if a == b:
+                        continue
+                    u, v = (a, b) if a < b else (b, a)
+                    if (u, v) in explicit_pairs or (u, v) in seen_window_pairs:
+                        continue
+                    seen_window_pairs.add((u, v))
+                    record_pair(u, v, weight_delta, i, j)
+
+    pairs: list[dict[str, Any]] = []
+    for a, b, data in graph.edges(data=True):
+        u, v = (a, b) if a < b else (b, a)
+        ids = [sentences[idx].id for idx in sorted(shared_indices.get((u, v), set()))]
+        pairs.append(
+            {
+                "from_id": u,
+                "from_name": session.all_characters[u].canonical_name,
+                "to_id": v,
+                "to_name": session.all_characters[v].canonical_name,
+                "cooccurrence_count": int(data["weight"]),
+                "shared_sentence_ids": ids,
+            }
+        )
+
+    pairs.sort(key=lambda item: (-item["cooccurrence_count"], item["from_id"], item["to_id"]))
+    return pairs[:max_pairs]
+
+
 @dataclass
 class ReadSentence:
     """One confirmed read-aloud sentence with a stable id for evidence matching."""
@@ -444,6 +747,7 @@ class StorySession:
     character_recency: dict[str, int] = field(default_factory=dict)
     all_relationships: dict[tuple[str, str], StoryRelationship] = field(default_factory=dict)
     all_events: list[str] = field(default_factory=list)
+    current_scene: SceneContext | None = None
     explanation_language: ExplanationLanguage = "hi-IN"
     locked_name_overrides: dict[str, str] = field(default_factory=dict)  # norm(wrong) -> right
     locked_character_ids: set[str] = field(default_factory=set)
@@ -460,6 +764,14 @@ class StorySession:
 
     def sentence_ids(self) -> set[str]:
         return {sentence.id for sentence in self.read_sentences}
+
+    def peek_next_sentence_id(self) -> str:
+        """Preview the next auto-generated sentence id without advancing `next_sentence_seq`."""
+        existing = self.sentence_ids()
+        seq = self.next_sentence_seq
+        while f"s{seq}" in existing:
+            seq += 1
+        return f"s{seq}"
 
     def resolve_sentence_id(self, sentence_id: str | None) -> str:
         """Use the client-provided sentence id when unique, else fall back to `s{n}`."""
@@ -555,6 +867,13 @@ class StorySession:
                 ),
                 uncertain=char.uncertain,
                 short_bio=_apply_text_overrides(char.short_bio, self.locked_name_overrides)[:280],
+                scene_location=(
+                    _apply_text_overrides(char.scene_location, self.locked_name_overrides)[:80].strip()
+                    or None
+                    if char.scene_location is not None
+                    else None
+                ),
+                evidence_sentence_ids=list(char.evidence_sentence_ids),
             )
             for char in active_chars
         ]
@@ -570,7 +889,17 @@ class StorySession:
             )
             if not label:
                 continue
-            cleaned_rels.append(StoryRelationship(source=rel.source, target=rel.target, label=label))
+            cleaned_rels.append(
+                StoryRelationship(
+                    source=rel.source,
+                    target=rel.target,
+                    label=label,
+                    status=rel.status,
+                    confidence=rel.confidence,
+                    basis=_apply_text_overrides(rel.basis, self.locked_name_overrides)[:120],
+                    evidence_sentence_ids=list(rel.evidence_sentence_ids),
+                )
+            )
 
         cleaned_events: list[str] = []
         seen_events: set[str] = set()
@@ -591,12 +920,19 @@ class StorySession:
             if isinstance(line, str) and line.strip()
         ][:MAX_SUMMARY_LINES]
 
+        self.current_scene = _merge_scene_context(
+            None,
+            self.current_scene,
+            self.locked_name_overrides,
+        )
+
         self.story_graph = StoryGraph(
             characters=cleaned_chars,
             relationships=cleaned_rels,
             events=cleaned_events,
             summary_lines=cleaned_summary,
             archived_character_count=max(0, len(self.all_characters) - len(cleaned_chars)),
+            scene_context=self.current_scene,
         )
         return self.story_graph
 
@@ -760,13 +1096,18 @@ class StoryEngine:
             session.all_events = []
             session.locked_character_ids = set()
             for idx, char in enumerate(story_graph.characters):
-                session.all_characters[char.id] = char
+                session.all_characters[char.id] = char.model_copy(deep=True)
                 session.character_recency[char.id] = idx
                 if _norm(char.canonical_name) in session.locked_name_overrides:
                     session.locked_character_ids.add(char.id)
             for rel in story_graph.relationships:
-                session.all_relationships[(rel.source, rel.target)] = rel
+                session.all_relationships[(rel.source, rel.target)] = rel.model_copy(deep=True)
             session.all_events = list(story_graph.events)
+            session.current_scene = _merge_scene_context(
+                None,
+                story_graph.scene_context,
+                session.locked_name_overrides,
+            )
             session.story_graph = session.rebuild_active_graph(
                 summary_lines=list(story_graph.summary_lines)
             )
@@ -783,6 +1124,7 @@ class StoryEngine:
         """Incrementally merge a validated LLM patch without duplicating IDs or reverting locks."""
         session.update_tick += 1
         id_remap: dict[str, str] = {}
+        valid_sentence_ids = session.sentence_ids()
 
         def find_existing_match(candidate: StoryCharacter) -> StoryCharacter | None:
             # 1. Exact existing ID match.
@@ -822,6 +1164,20 @@ class StoryEngine:
             if not resolved_canonical:
                 continue
 
+            verified_evidence = _sanitize_evidence_ids(
+                candidate.evidence_sentence_ids,
+                valid_sentence_ids,
+            )
+            cleaned_loc = (
+                _apply_text_overrides(
+                    candidate.scene_location.strip(),
+                    session.locked_name_overrides,
+                )[:80].strip()
+                or None
+                if candidate.scene_location is not None
+                else None
+            )
+
             existing = find_existing_match(candidate)
             if existing is not None:
                 id_remap[candidate.id] = existing.id
@@ -849,6 +1205,12 @@ class StoryEngine:
                     )[:280]
                 if not candidate.uncertain:
                     existing.uncertain = False
+                if cleaned_loc is not None:
+                    existing.scene_location = cleaned_loc
+                existing.evidence_sentence_ids = _merge_unique_ids(
+                    existing.evidence_sentence_ids,
+                    verified_evidence,
+                )
                 session.character_recency[existing.id] = session.update_tick
             else:
                 new_id = (
@@ -871,6 +1233,8 @@ class StoryEngine:
                         candidate.short_bio.strip(),
                         session.locked_name_overrides,
                     )[:280],
+                    scene_location=cleaned_loc,
+                    evidence_sentence_ids=verified_evidence,
                 )
                 session.all_characters[new_id] = created
                 session.character_recency[new_id] = session.update_tick
@@ -885,6 +1249,17 @@ class StoryEngine:
             resolved = session.resolve_character(raw_id)
             return resolved.id if resolved is not None else None
 
+        # Process invalidations before additions so same-patch replacements stick.
+        for inv in patch.invalidate_relationships:
+            src_id = map_endpoint(inv.source)
+            dst_id = map_endpoint(inv.target)
+            if not src_id or not dst_id:
+                continue
+            session.all_relationships.pop((src_id, dst_id), None)
+            reverse_rel = session.all_relationships.get((dst_id, src_id))
+            if reverse_rel is not None and reverse_rel.status == "inferred":
+                session.all_relationships.pop((dst_id, src_id), None)
+
         for rel in patch.add_relationships:
             src_id = map_endpoint(rel.source)
             dst_id = map_endpoint(rel.target)
@@ -895,11 +1270,68 @@ class StoryEngine:
             )
             if not label:
                 continue
-            session.all_relationships[(src_id, dst_id)] = StoryRelationship(
-                source=src_id,
-                target=dst_id,
-                label=label,
+            verified_evidence = _sanitize_evidence_ids(
+                rel.evidence_sentence_ids,
+                valid_sentence_ids,
             )
+            if rel.status == "inferred":
+                if rel.confidence < MIN_INFERRED_CONFIDENCE:
+                    continue
+                if valid_sentence_ids and not verified_evidence:
+                    continue
+            patched_basis = _apply_text_overrides(
+                rel.basis.strip(),
+                session.locked_name_overrides,
+            )[:120]
+            edge_key = (src_id, dst_id)
+            existing_rel = session.all_relationships.get(edge_key)
+            if existing_rel is not None:
+                # Never downgrade an explicit relationship to inferred.
+                if existing_rel.status == "explicit" and rel.status == "inferred":
+                    continue
+                merged_evidence = _merge_unique_ids(
+                    existing_rel.evidence_sentence_ids,
+                    verified_evidence,
+                )
+                merged_basis = patched_basis or existing_rel.basis
+                if existing_rel.status == "inferred" and rel.status == "inferred":
+                    has_new_evidence = any(
+                        eid not in existing_rel.evidence_sentence_ids for eid in verified_evidence
+                    )
+                    adds_basis = bool(patched_basis) and not existing_rel.basis
+                    if rel.confidence < existing_rel.confidence:
+                        continue
+                    if (
+                        rel.confidence == existing_rel.confidence
+                        and not has_new_evidence
+                        and not adds_basis
+                    ):
+                        continue
+                session.all_relationships[edge_key] = StoryRelationship(
+                    source=src_id,
+                    target=dst_id,
+                    label=label,
+                    status=rel.status,
+                    confidence=rel.confidence,
+                    basis=merged_basis,
+                    evidence_sentence_ids=merged_evidence,
+                )
+            else:
+                session.all_relationships[edge_key] = StoryRelationship(
+                    source=src_id,
+                    target=dst_id,
+                    label=label,
+                    status=rel.status,
+                    confidence=rel.confidence,
+                    basis=patched_basis,
+                    evidence_sentence_ids=verified_evidence,
+                )
+
+        session.current_scene = _merge_scene_context(
+            session.current_scene,
+            patch.scene_context,
+            session.locked_name_overrides,
+        )
 
         for raw_event in patch.add_events:
             cleaned = raw_event.strip()
@@ -982,6 +1414,27 @@ class StoryEngine:
                 char.short_bio,
                 session.locked_name_overrides,
             )[:280]
+            if char.scene_location is not None:
+                char.scene_location = (
+                    _apply_text_overrides(
+                        char.scene_location,
+                        session.locked_name_overrides,
+                    )[:80].strip()
+                    or None
+                )
+
+        for rel in session.all_relationships.values():
+            if rel.basis:
+                rel.basis = _apply_text_overrides(
+                    rel.basis,
+                    session.locked_name_overrides,
+                )[:120]
+
+        session.current_scene = _merge_scene_context(
+            None,
+            session.current_scene,
+            session.locked_name_overrides,
+        )
 
         return session.rebuild_active_graph()
 
@@ -999,16 +1452,33 @@ class StoryEngine:
         cleaned_new = new_text.strip() if new_text is not None else ""
 
         # Snapshot strictly under lock; do NOT mutate language or last_explained_index before LLM succeeds.
+        pending_sentence_id: str | None = None
         async with session.lock:
             if cleaned_new:
                 session.ensure_can_append_paragraph(cleaned_new)
                 newly_processed = cleaned_new
                 target_index = len(session.read_sentences)
+                pending_sentence_id = session.peek_next_sentence_id()
+                newly_read_sentences = [{"id": pending_sentence_id, "text": cleaned_new}]
             else:
                 target_index = len(session.read_sentences)
                 unread = session.read_sentences[session.last_explained_index : target_index]
                 newly_processed = "\n\n".join(sentence.text for sentence in unread).strip()
+                newly_read_sentences = [
+                    {"id": sentence.id, "text": sentence.text} for sentence in unread
+                ]
 
+            trailing_context_read_only = _get_trailing_context(
+                session.read_sentences,
+                session.last_explained_index,
+                window=2,
+            )
+            current_scene_snapshot = (
+                session.current_scene.model_dump()
+                if session.current_scene is not None
+                else None
+            )
+            unlinked_pairs = _find_unlinked_cooccurring_pairs(session)
             effective_lang: ExplanationLanguage = (
                 explanation_language
                 if explanation_language is not None
@@ -1039,11 +1509,18 @@ class StoryEngine:
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[effective_lang]
         system_prompt = (
             f"You are {_companion_label(companion_name)}'s incremental story-graph builder. {NO_SPOILER_RULES}\n"
-            f"Write short_bio, relationship labels, events, and summary_lines in everyday spoken "
-            f"{lang_en} ({lang_native}, BCP-47 {effective_lang}) using its native script.\n"
-            "Return ONLY a DELTA of changes from newly_read_text: upsert_characters (new or changed "
-            "characters only), add_relationships (new edges only), add_events (new events only), and "
-            "summary_lines (at most 3). Do NOT repeat unchanged characters, edges, or prior events. "
+            f"Write short_bio, relationship labels, basis, events, summary_lines, and scene_context in "
+            f"everyday spoken {lang_en} ({lang_native}, BCP-47 {effective_lang}) using its native script.\n"
+            "Return ONLY a DELTA of changes from newly_read_sentences: upsert_characters (new or changed "
+            "characters only, with optional scene_location and evidence_sentence_ids), add_relationships "
+            "(new or upgraded edges with status 'explicit' or 'inferred', confidence 0..1, basis, and "
+            "evidence_sentence_ids), invalidate_relationships (edges contradicted by newly_read_sentences), "
+            "add_events (new events only), summary_lines (at most 3), and scene_context (or null). "
+            "Use trailing_context_read_only ONLY to resolve pronouns and references; never re-emit prior events. "
+            "Review unlinked_cooccurring_pairs only as hints — add a relationship ONLY if the read sentences "
+            "support it. In summary_lines, briefly hedge any inferred links (e.g. 'seems to know…', "
+            "'likely waiting for…') rather than stating guesses as certainty. "
+            "Do NOT repeat unchanged characters, edges, or prior events. "
             "Merge pronouns and descriptors (e.g. 'he', 'she', 'the boy', 'वह') into the matching existing "
             "character ID instead of creating duplicate characters. Preserve existing character IDs unchanged. "
             "Return ONLY valid JSON matching the schema."
@@ -1053,12 +1530,17 @@ class StoryEngine:
             "explanation_language_name": lang_en,
             "existing_story_graph": graph_snapshot.model_dump(by_alias=True),
             "locked_name_overrides": overrides_snapshot,
-            "newly_read_text": newly_processed,
+            "current_scene": current_scene_snapshot,
+            "trailing_context_read_only": trailing_context_read_only,
+            "newly_read_sentences": newly_read_sentences,
+            "unlinked_cooccurring_pairs": unlinked_pairs,
             "task": (
-                "Return ONLY incremental changes from newly_read_text as upsert_characters, "
-                "add_relationships, add_events, and summary_lines. Never rebuild from scratch or drop "
-                "existing characters. Keep active characters at most 8, relationship labels 1-3 words, "
-                "and summary_lines at most 3."
+                "Return ONLY incremental changes from newly_read_sentences as upsert_characters, "
+                "add_relationships, invalidate_relationships, add_events, summary_lines, and "
+                "scene_context. Cite exact sentence IDs in evidence_sentence_ids. Never rebuild "
+                "from scratch or drop existing characters. Keep active characters at most 8, "
+                "relationship labels 1-3 words, and summary_lines at most 3. Briefly hedge "
+                "inferred links in summary_lines rather than stating guesses as certainty."
             ),
         }
         try:
@@ -1068,7 +1550,7 @@ class StoryEngine:
                 "panna_story_graph_patch",
                 STORY_EXPLAIN_JSON_SCHEMA,
                 LlmStoryPatch,
-                max_tokens=900,
+                max_tokens=1150,
             )
         except Exception as exc:
             # Never mutate language, index, paragraphs, or existing story map on LLM failure.
@@ -1091,7 +1573,7 @@ class StoryEngine:
             if cleaned_new:
                 session.ensure_can_append_paragraph(cleaned_new)
                 appended_at_target = len(session.read_sentences) == target_index
-                resolved_id = session.resolve_sentence_id(None)
+                resolved_id = session.resolve_sentence_id(pending_sentence_id)
                 session.read_sentences.append(ReadSentence(id=resolved_id, text=cleaned_new))
                 if appended_at_target:
                     session.last_explained_index = len(session.read_sentences)
@@ -1169,6 +1651,9 @@ class StoryEngine:
             f"You are {_companion_label(companion_name)}'s character guide. {NO_SPOILER_RULES}\n"
             f"Answer in everyday spoken {lang_en} ({lang_native}, {lang}) "
             "using its native script in 1 to 2 short sentences. "
+            "Use matched_character.scene_location and connected_relationships (including status and basis) "
+            "when relevant. If mentioning a relationship with status='inferred', ALWAYS use hedged phrasing "
+            "(e.g. 'seems to', 'likely', 'appears to') and never state guesses as certainty. "
             "If the character has NOT appeared in read_text, set found=false and say so plainly. "
             "Return ONLY valid JSON matching the schema."
         )
@@ -1271,38 +1756,51 @@ class StoryEngine:
         session_id: str,
         llm_json_fn: LlmJsonCallable[LlmWordMeaning],
         *,
-        word: str,
+        word: str | None = None,
         utterance: str | None = None,
+        target_language: ExplanationLanguage | None = None,
         translate_fn: Callable[[str, str], Awaitable[str]] | None = None,
         companion_name: str = "Panna",
     ) -> DefineWordResponse:
         """Explain one word's meaning in context, grounded only in the sentence just read.
 
-        If the LLM fails and `translate_fn` is provided, falls back to translating the
-        word into the explanation language via Sarvam Translate (Mayura).
+        When `word` is omitted, the LLM identifies the target word from the reader's
+        utterance (no keyword or regex extraction). If the LLM fails and `translate_fn`
+        is provided, falls back to translating the word into the explanation language.
         """
         key = session_id.strip() or "default"
         existing = self.peek_session(key)
         if existing is not None:
             async with existing.lock:
-                lang = existing.explanation_language
+                session_lang = existing.explanation_language
                 sentences_snapshot = list(existing.read_sentences)
                 overrides_snapshot = existing.display_overrides()
         else:
-            lang = "hi-IN"
+            session_lang = "hi-IN"
             sentences_snapshot = []
             overrides_snapshot = {}
 
-        cleaned_word = word.strip()
-        context_sentences = _slice_context_for_word(sentences_snapshot, cleaned_word)
+        lang: ExplanationLanguage = target_language or session_lang
+        cleaned_word = (word or "").strip()
+        context_sentences = (
+            _slice_context_for_word(sentences_snapshot, cleaned_word)
+            if cleaned_word
+            else sentences_snapshot[-3:]
+        )
         read_so_far = "\n\n".join(sentence.text for sentence in context_sentences).strip()
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[lang]
+        target_instruction = (
+            f"the single word '{cleaned_word}'"
+            if cleaned_word
+            else "the word or short phrase the reader is asking about"
+        )
         system_prompt = (
             f"You are {_companion_label(companion_name)}'s gentle reading companion. {NO_SPOILER_RULES}\n"
-            f"Explain the meaning of the single word '{cleaned_word}' as used in the sentence just read aloud, "
-            f"in EXACTLY 1 short, warm spoken sentence in everyday {lang_en} ({lang_native}, {lang}) "
-            "using its native script. Use ONLY the read text for context; never add outside plot spoilers. "
-            "Return ONLY valid JSON matching the schema."
+            f"Identify {target_instruction} from the reader's utterance and explain its meaning as used in "
+            f"the sentence just read aloud, in EXACTLY 1 short, warm spoken sentence in everyday {lang_en} "
+            f"({lang_native}, {lang}) using its native script. Return the identified word in 'word' exactly "
+            "as it appears in the story text, and the explanation in 'meaning'. Use ONLY the read text for "
+            "context; never add outside plot spoilers. Return ONLY valid JSON matching the schema."
         )
         user_payload = {
             "explanation_language": lang,
@@ -1320,39 +1818,49 @@ class StoryEngine:
                 LlmWordMeaning,
                 max_tokens=180,
             )
+            candidate = (result.word or cleaned_word or "").strip()[:120]
+            story_word, sentence_id = _locate_word_in_sentences(sentences_snapshot, candidate)
+            resolved_word = story_word or candidate or (utterance or "").strip()[:120]
             meaning = _apply_text_overrides(result.meaning.strip(), overrides_snapshot)
             return DefineWordResponse(
                 session_id=key,
-                word=cleaned_word,
+                word=resolved_word,
                 meaning=meaning,
                 explanation_language=lang,
+                sentence_id=sentence_id,
                 recovered_from_error=False,
             )
         except Exception as exc:
             if getattr(exc, "code", None) == "invalid_api_key":
                 raise
-            if translate_fn is not None:
+            if translate_fn is not None and cleaned_word:
                 try:
                     translated = await translate_fn(cleaned_word, lang)
                     if translated:
+                        story_word, sentence_id = _locate_word_in_sentences(
+                            sentences_snapshot, cleaned_word
+                        )
                         return DefineWordResponse(
                             session_id=key,
-                            word=cleaned_word,
+                            word=story_word or cleaned_word,
                             meaning=translated,
                             explanation_language=lang,
+                            sentence_id=sentence_id,
                             recovered_from_error=True,
                         )
                 except Exception:  # noqa: BLE001, S110 - fallback translation is best-effort
                     pass
+            story_word, sentence_id = _locate_word_in_sentences(sentences_snapshot, cleaned_word)
             return DefineWordResponse(
                 session_id=key,
-                word=cleaned_word,
+                word=story_word or cleaned_word or (utterance or "").strip()[:120],
                 meaning=(
                     f"({lang_native}) Could not look up that word just now."
                     if lang != "en-IN"
                     else "Could not look up that word just now."
                 ),
                 explanation_language=lang,
+                sentence_id=sentence_id,
                 recovered_from_error=True,
             )
 
@@ -1373,21 +1881,42 @@ class StoryEngine:
                 session.locked_name_overrides,
             )[:280]
 
-        label_by_edge: dict[tuple[str, str], str] = {}
         for rel in translated.relationships:
             edge_key = (rel.source, rel.target)
-            if edge_key in session.all_relationships:
-                trimmed = _trim_relationship_label(
-                    _apply_text_overrides(rel.label, session.locked_name_overrides)
-                )
-                if trimmed:
-                    label_by_edge[edge_key] = trimmed
-        for edge_key, new_label in label_by_edge.items():
+            if edge_key not in session.all_relationships:
+                continue
             existing_rel = session.all_relationships[edge_key]
+            trimmed_label = _trim_relationship_label(
+                _apply_text_overrides(rel.label, session.locked_name_overrides)
+            )
+            new_label = trimmed_label or _trim_relationship_label(
+                _apply_text_overrides(existing_rel.label, session.locked_name_overrides)
+            )
+            if not new_label:
+                continue
+            translated_basis = _apply_text_overrides(
+                rel.basis.strip(),
+                session.locked_name_overrides,
+            )[:120].strip()
+            existing_basis = _apply_text_overrides(
+                existing_rel.basis.strip(),
+                session.locked_name_overrides,
+            )[:120].strip()
             session.all_relationships[edge_key] = StoryRelationship(
                 source=existing_rel.source,
                 target=existing_rel.target,
                 label=new_label,
+                status=existing_rel.status,
+                confidence=existing_rel.confidence,
+                basis=translated_basis or existing_basis,
+                evidence_sentence_ids=list(existing_rel.evidence_sentence_ids),
+            )
+
+        if session.current_scene is not None and translated.scene_context is not None:
+            session.current_scene = _merge_scene_context(
+                session.current_scene,
+                translated.scene_context,
+                session.locked_name_overrides,
             )
 
         if translated.events and len(translated.events) == len(session.all_events):
@@ -1477,6 +2006,7 @@ class StoryEngine:
                 session.all_characters
                 or session.all_events
                 or session.story_graph.summary_lines
+                or session.current_scene is not None
             )
 
             if not has_graph_content:
@@ -1521,6 +2051,11 @@ class StoryEngine:
                 ],
                 "events": list(session.all_events),
                 "summary_lines": list(session.story_graph.summary_lines),
+                "scene_context": (
+                    session.current_scene.model_dump()
+                    if session.current_scene is not None
+                    else None
+                ),
             }
 
         if llm_json_fn is None:
@@ -1529,9 +2064,11 @@ class StoryEngine:
         lang_en, lang_native = SUPPORTED_LANGUAGE_LABELS[target_lang]
         system_prompt = (
             f"You are Panna's multilingual story-map translator. {NO_SPOILER_RULES}\n"
-            f"Translate short_bio, relationship labels (1-3 words), events (same order and count), "
-            f"and summary_lines (max 3 lines) into everyday spoken {lang_en} ({lang_native}, {target_lang}) "
-            "using that language's native script.\n"
+            f"Translate short_bio, relationship labels (1-3 words), relationship basis (short phrase; "
+            f"keep empty string if input basis is empty), events (same order and count), summary_lines "
+            f"(max 3 lines), and scene_context (location, mood_or_time, and key_objects; return null "
+            f"if input scene_context is null) into everyday spoken {lang_en} ({lang_native}, "
+            f"{target_lang}) using that language's native script.\n"
             "CRITICAL: Keep EVERY character `id` and EVERY relationship `(from, to)` pair EXACTLY identical. "
             "Do NOT add, remove, or invent characters, relationships, events, or facts. "
             "Return ONLY valid JSON matching the schema."
@@ -1569,6 +2106,7 @@ class StoryEngine:
                 not session.all_characters
                 and not session.all_events
                 and not session.story_graph.summary_lines
+                and session.current_scene is None
             ):
                 return StoryLanguageResponse(
                     session_id=session.session_id,
@@ -1619,6 +2157,7 @@ class StoryEngine:
             existing.character_recency.clear()
             existing.all_relationships.clear()
             existing.all_events.clear()
+            existing.current_scene = None
             existing.locked_name_overrides.clear()
             existing.locked_character_ids.clear()
             existing.next_char_seq = 1

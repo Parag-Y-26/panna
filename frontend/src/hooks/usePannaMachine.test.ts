@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import source from './usePannaMachine.ts?raw';
 import {
+  ApiError,
   INITIAL_STATE,
   buildPreviouslyRecap,
-  extractWordToDefine,
+  formatWhisperError,
   pannaReducer,
   selectEvidenceLineId,
   shouldAutoReturnToReading,
@@ -224,13 +225,6 @@ describe('evidence highlighting and restore', () => {
     expect(selectEvidenceLineId({ correct: false, evidence_sentence_id: null }, lines)).toBeNull();
   });
 
-  it('extracts the target word from define-word utterances', () => {
-    expect(extractWordToDefine('What does lantern mean?')).toBe('lantern');
-    expect(extractWordToDefine('Lantern ka matlab kya hai?')).toBe('Lantern');
-    expect(extractWordToDefine('What is the meaning of dhundh?')).toBe('dhundh');
-    expect(extractWordToDefine('Ya shabdacha arth kay?')).toBe('shabdacha');
-  });
-
   it('keeps only confirmed story lines for restore history', () => {
     const lines: TranscriptLine[] = [
       { ...LINE, id: 's1', text: 'Ravi walked.', status: 'story' },
@@ -269,6 +263,131 @@ describe('persistence wiring (source invariants)', () => {
   it('repopulates storyHistoryRef from restored story lines in openCover', () => {
     const openBlock = source.slice(source.indexOf('const openCover'), source.indexOf('const handlePageTap'));
     expect(openBlock).toContain('storyHistoryRef.current = storyLines.map((line) => line.text)');
-    expect(openBlock).toContain('storyLinesFromSaved(saved.finalLines)');
+    expect(openBlock).toContain('storyLinesFromSaved(activePage?.lines ?? [])');
+  });
+
+  it('surfaces /api/intent failures via SET_CONNECTION_NOTICE while keeping the line', () => {
+    const catchBlock = source.slice(
+      source.indexOf('[panna:intent:error]'),
+      source.indexOf('if (intentRes.intent', source.indexOf('[panna:intent:error]'))
+    );
+    expect(catchBlock).toContain('SET_CONNECTION_NOTICE');
+    expect(catchBlock).toContain('formatWhisperError');
+    expect(catchBlock).toContain('Voice command analysis temporarily unavailable');
+    expect(catchBlock).toContain('MARK_LINE_STATUS');
+    expect(catchBlock).toContain("status: 'story'");
+  });
+
+  it('forwards detected language metadata into /api/intent', () => {
+    expect(source).toContain('detected_language: detectedLanguage');
+    expect(source).toContain('language_probability: languageProbability');
+    expect(source).toContain('event.language_code ?? null');
+    expect(source).toContain('event.language_probability ?? null');
+  });
+
+  it('re-arms saaras:v4 auto-LID after an explicit language switch', () => {
+    const switchBlock = source.slice(
+      source.indexOf("case 'change_language'"),
+      source.indexOf("case 'explain'")
+    );
+    expect(switchBlock).toContain("updateSttConfig({ languageCode: 'auto' })");
+  });
+
+  it('routes create_page and go_to_index without keyword extraction', () => {
+    expect(source).toContain("case 'create_page'");
+    expect(source).toContain("case 'go_to_index'");
+    expect(source).toContain("dispatch({ type: 'CREATE_PAGE' })");
+    expect(source).toContain("dispatch({ type: 'OPEN_INDEX' })");
+    expect(source).not.toContain('extractWordToDefine');
+    expect(source).toContain('recent_context: recentContext');
+    expect(source).toContain('storyHistoryRef.current.slice(-3)');
+  });
+});
+
+describe('multi-page reducer actions', () => {
+  const STORY_LINE: TranscriptLine = { ...LINE, status: 'story' };
+
+  it('CREATE_PAGE appends a blank page and makes it active', () => {
+    const withLine = pannaReducer(INITIAL_STATE, { type: 'FINAL_LINE', line: STORY_LINE });
+    const created = pannaReducer(withLine, { type: 'CREATE_PAGE' });
+    expect(created.pages).toHaveLength(2);
+    expect(created.pages[0].lines).toHaveLength(1);
+    expect(created.pages[1].pageNumber).toBe(2);
+    expect(created.pages[1].lines).toEqual([]);
+    expect(created.activePageId).toBe(created.pages[1].id);
+    expect(created.finalLines).toEqual([]);
+    expect(created.view).toBe('reading');
+  });
+
+  it('SELECT_PAGE switches active lines and returns to reading', () => {
+    const withLine = pannaReducer(INITIAL_STATE, { type: 'FINAL_LINE', line: STORY_LINE });
+    const created = pannaReducer(withLine, { type: 'CREATE_PAGE' });
+    const firstPageId = created.pages[0].id;
+    const selected = pannaReducer(created, { type: 'SELECT_PAGE', pageId: firstPageId });
+    expect(selected.activePageId).toBe(firstPageId);
+    expect(selected.finalLines).toHaveLength(1);
+    expect(selected.finalLines[0].text).toBe('Ravi walked.');
+    expect(selected.view).toBe('reading');
+  });
+
+  it('OPEN_INDEX transitions to the index view without losing pages', () => {
+    const withLine = pannaReducer(INITIAL_STATE, { type: 'FINAL_LINE', line: STORY_LINE });
+    const indexed = pannaReducer(withLine, { type: 'OPEN_INDEX' });
+    expect(indexed.view).toBe('index');
+    expect(indexed.pages[0].lines).toHaveLength(1);
+  });
+
+  it('drops transient pending command lines when creating or opening the index', () => {
+    const withPending = pannaReducer(INITIAL_STATE, { type: 'FINAL_LINE', line: LINE });
+    const created = pannaReducer(withPending, { type: 'CREATE_PAGE' });
+    expect(created.pages[0].lines).toEqual([]);
+  });
+
+  it('RESTORE_CHAPTER restores multiple pages and active page lines', () => {
+    const page1 = {
+      id: 'p1',
+      pageNumber: 1,
+      title: 'Ravi walked.',
+      lines: [LINE],
+      createdAt: 't',
+      updatedAt: 't',
+    };
+    const page2 = {
+      id: 'p2',
+      pageNumber: 2,
+      title: '',
+      lines: [],
+      createdAt: 't',
+      updatedAt: 't',
+    };
+    const restored = pannaReducer(INITIAL_STATE, {
+      type: 'RESTORE_CHAPTER',
+      finalLines: [LINE],
+      pages: [page1, page2],
+      activePageId: 'p2',
+      storyGraph: EMPTY_GRAPH,
+      explanationLanguage: 'hi-IN',
+    });
+    expect(restored.pages).toHaveLength(2);
+    expect(restored.activePageId).toBe('p2');
+    expect(restored.finalLines).toEqual([]);
+  });
+});
+
+describe('formatWhisperError', () => {
+  it('distinguishes 401 invalid key, 429 rate limit, 502 upstream, and invalid_llm_json', () => {
+    expect(formatWhisperError(new ApiError(401, 'invalid_api_key', 'bad', null), 'fallback')).toContain(
+      'API key was rejected'
+    );
+    expect(formatWhisperError(new ApiError(429, 'rate_limited', 'slow', 3), 'fallback')).toContain(
+      'wait 3s'
+    );
+    expect(formatWhisperError(new ApiError(502, 'prism_http_error', 'down', null), 'fallback')).toContain(
+      'temporarily unavailable'
+    );
+    expect(formatWhisperError(new ApiError(502, 'invalid_llm_json', 'bad json', null), 'fallback')).toContain(
+      'came back unclear'
+    );
+    expect(formatWhisperError(new Error('network'), 'fallback')).toBe('fallback');
   });
 });

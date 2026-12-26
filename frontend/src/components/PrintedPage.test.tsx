@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PrintedPage } from './PrintedPage';
-import type { TranscriptLine } from '../types/panna';
+import type { TranscriptLine, WordNote } from '../types/panna';
 
 const LINES: TranscriptLine[] = [
   { id: 'l1', text: 'Ravi found a brass key.', pauseMs: 0, timestamp: 't', status: 'story' },
@@ -54,5 +54,45 @@ describe('PrintedPage', () => {
 
   it('never renders a <button> element', () => {
     expect(render('l1').toLowerCase()).not.toContain('<button');
+  });
+
+  it('highlights the defined word in its line and shows a sticky note with the meaning', () => {
+    const note: WordNote = {
+      word: 'lantern',
+      meaning: 'लालटेन एक छोटा दीपक है।',
+      language: 'hi-IN',
+      sentenceId: 'l1',
+      lineId: 'l1',
+    };
+    const lines: TranscriptLine[] = [
+      { id: 'l1', text: 'Ravi held a small lantern in the fog.', pauseMs: 0, timestamp: 't', status: 'story' },
+      ...LINES.slice(1),
+    ];
+    const html = renderToStaticMarkup(
+      <PrintedPage
+        finalLines={lines}
+        partialText=""
+        dotState="listening"
+        explanationLanguage="hi-IN"
+        connectionNotice={null}
+        evidenceLineId={null}
+        wordNote={note}
+        onWake={() => undefined}
+      />
+    );
+    expect(html).toContain('printed-page__word--highlighted');
+    expect(html).toMatch(/printed-page__word--highlighted[^>]*>lantern</);
+    expect(html).toContain('printed-page__sticky-note');
+    expect(html).toContain('printed-page__sticky-word');
+    expect(html).toContain('printed-page__sticky-meaning');
+    expect(html).toContain('लालटेन एक छोटा दीपक है।');
+    expect(html).toContain('lang="hi-IN"');
+    expect(html.toLowerCase()).not.toContain('<button');
+  });
+
+  it('renders no sticky note when no word has been defined', () => {
+    const html = render('l1');
+    expect(html).not.toContain('printed-page__sticky-note');
+    expect(html).not.toContain('printed-page__word--highlighted');
   });
 });

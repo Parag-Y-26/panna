@@ -50,7 +50,7 @@
 
 ## 2026-12-25 — Phase 2 Scope: Intent Router, Incremental Story Engine & 8-Active Character Limit
 - **Decision**: For Phase 2 (no SVG story map UI and no TTS playback yet), extend the flat backend layout with `backend/story_engine.py` and `backend/eval_prism.py`:
-  - `POST /api/intent` calls `sarvam-prism` (`POST /v2/systemone`) with exactly 8 allowed intents (`story`, `explain`, `change_language`, `who_is`, `fix_name`, `pause`, `resume`, `close`), 11 supported languages (`od-IN` for Odia) + `unsupported`, optional character choice, and `INTENT_CONFIDENCE_THRESHOLD=0.7` fallback to `story`.
+  - `POST /api/intent` calls `sarvam-prism` (`POST /v2/systemone`) with 11 semantic intents (`story`, `explain`, `change_language`, `who_is`, `fix_name`, `define_word`, `create_page`, `go_to_index`, `pause`, `resume`, `close`), 11 supported languages (`od-IN` for Odia) + `unsupported`, optional character choice, detected-language + recent-context state, and `INTENT_CONFIDENCE_THRESHOLD=0.7` fallback to `story`.
   - Per-session in-memory backend state tracks `read_paragraphs`, `story_graph`, `explanation_language` (default `hi-IN`), and `locked_name_overrides`.
   - **Character cap reconciliation**: API `story_graph.characters` returns **max 8 active** characters per the explicit Phase 2 spec while preserving archived character IDs internally so returning characters merge cleanly without losing IDs or locked name overrides.
   - `POST /api/story/fix-name` extracts `{old_name, corrected_name}` via `sarvam-105b`, applies immediately, locks the override, and pushes updated `keyterms` to any active `/ws/stt` proxy matching `session_id` (and returns `keyterms` to the frontend).

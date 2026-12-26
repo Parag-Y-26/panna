@@ -238,16 +238,16 @@ Open **`127.0.0.1:8000`**. FastAPI serves the compiled React SPA alongside `/api
 ## Testing & Verification
 
 ```bash
-# Backend lint, unit tests (72 tests), and acceptance matrix
+# Backend lint, unit tests (134 tests), and acceptance matrix
 cd backend
 pip install -r requirements-dev.txt
 ruff check .
 pytest tests/ -q
 python test_acceptance.py     # Offline + live acceptance matrix
 python smoke_test.py          # Verify .env + live Sarvam endpoints
-python eval_prism.py          # 41-case intent eval (0 false closes target)
+python eval_prism.py          # 74-case intent eval (target >= 65/74, 0 false closes)
 
-# Frontend typecheck & unit tests (84 tests)
+# Frontend typecheck & unit tests (145 tests)
 cd ../frontend
 npx tsc --noEmit
 npm test
@@ -265,9 +265,9 @@ panna/
 │   ├── sarvam_client.py     # Saaras v4 WS proxy, Prism, 105B, Mayura, Bulbul streaming TTS + cache
 │   ├── story_engine.py      # No-spoiler story graph, character archival, recall & name locking
 │   ├── schemas.py           # Strict Pydantic v2 request/response & JSON schema models
-│   ├── eval_prism.py        # 41-case multilingual & adversarial intent benchmark
+│   ├── eval_prism.py        # 74-case multilingual & adversarial intent benchmark
 │   ├── test_acceptance.py   # End-to-end offline & live acceptance suite
-│   └── tests/               # 72 pytest unit tests
+│   └── tests/               # 134 pytest unit tests
 ├── frontend/
 │   ├── public/
 │   │   └── pcm-processor.js # AudioWorklet for 16 kHz mono linear16 PCM capture

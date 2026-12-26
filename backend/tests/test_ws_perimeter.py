@@ -11,7 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 
 
 class _NoopProxy:
-    def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+    def __init__(self, *, api_key, emit_event, model, keyterms=None, language_code=None, mode=None) -> None:
         pass
 
     async def connect(self) -> bool:

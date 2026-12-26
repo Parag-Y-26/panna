@@ -42,4 +42,4 @@
 - Never write audio bytes to disk or any browser storage (`localStorage`, `sessionStorage`, `IndexedDB`).
 - Never trust LLM JSON without Pydantic validation and retry-once fallback.
 - Never hardcode secrets or commit `.env`.
-- Never use `or-IN` for Odia with Sarvam APIs — always `od-IN`.
+- Never use `or-IN` for Odia with Sarvam TTS, Prism, or Translate — always `od-IN`. The one exception is `saaras:v4` Realtime (`/speech-to-text-realtime/ws`), which requires `or-IN`; normalize at the boundary with `normalize_outbound_stt_lang_code` / `normalize_inbound_stt_lang_code` in `backend/sarvam_client.py`.

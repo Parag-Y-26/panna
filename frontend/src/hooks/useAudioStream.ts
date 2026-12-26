@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientControlMessage, ServerEvent } from '../types/panna';
+import type { ClientControlMessage, ServerEvent, SttMode } from '../types/panna';
 import { SpeechGate } from '../lib/speechGate';
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -50,6 +50,7 @@ export interface UseAudioStreamResult {
   stopPlayback: () => void;
   updateKeyterms: (terms: string[]) => void;
   syncLocalKeyterms: (terms: string[]) => void;
+  updateSttConfig: (config: { languageCode?: string; mode?: SttMode }) => void;
 }
 
 /**
@@ -104,7 +105,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function parseServerEvent(raw: string): ServerEvent | null {
+export function parseServerEvent(raw: string): ServerEvent | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -125,7 +126,30 @@ function parseServerEvent(raw: string): ServerEvent | null {
     const pauseMs = typeof parsed.pause_ms === 'number' && Number.isFinite(parsed.pause_ms)
       ? Math.max(0, Math.round(parsed.pause_ms))
       : 0;
-    return { type: parsed.type, text: parsed.text, pause_ms: pauseMs, timestamp };
+    const languageCode =
+      typeof parsed.language_code === 'string'
+        ? parsed.language_code
+        : typeof parsed.language === 'string'
+          ? parsed.language
+          : null;
+    const rawProbability =
+      typeof parsed.language_probability === 'number'
+        ? parsed.language_probability
+        : typeof parsed.language_confidence === 'number'
+          ? parsed.language_confidence
+          : null;
+    const languageProbability =
+      rawProbability !== null && Number.isFinite(rawProbability)
+        ? Math.max(0, Math.min(1, rawProbability))
+        : null;
+    return {
+      type: parsed.type,
+      text: parsed.text,
+      pause_ms: pauseMs,
+      language_code: languageCode,
+      language_probability: languageProbability,
+      timestamp,
+    };
   }
 
   if (parsed.type === 'status') {
@@ -259,6 +283,7 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
   const reconnectAttemptRef = useRef(0);
   const lastSpeechAtRef = useRef<number | null>(null);
   const keytermsRef = useRef<string[]>([]);
+  const sttConfigRef = useRef<{ languageCode?: string; mode?: SttMode }>({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const wsInitSentRef = useRef(false);
@@ -715,6 +740,10 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
           type: 'init',
           session_id: sessionId,
           keyterms: keytermsRef.current,
+          ...(sttConfigRef.current.languageCode
+            ? { language_code: sttConfigRef.current.languageCode }
+            : {}),
+          ...(sttConfigRef.current.mode ? { mode: sttConfigRef.current.mode } : {}),
         })
       );
       wsInitSentRef.current = true;
@@ -996,6 +1025,25 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     [sendControlMessage]
   );
 
+  const updateSttConfig = useCallback(
+    (config: { languageCode?: string; mode?: SttMode }) => {
+      const next: { languageCode?: string; mode?: SttMode } = {};
+      if (config.languageCode) {
+        next.languageCode = config.languageCode;
+      }
+      if (config.mode) {
+        next.mode = config.mode;
+      }
+      sttConfigRef.current = next;
+      sendControlMessage({
+        type: 'update_stt_config',
+        ...(next.languageCode ? { language_code: next.languageCode } : {}),
+        ...(next.mode ? { mode: next.mode } : {}),
+      });
+    },
+    [sendControlMessage]
+  );
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -1020,5 +1068,6 @@ export function useAudioStream(options: UseAudioStreamOptions): UseAudioStreamRe
     stopPlayback,
     updateKeyterms,
     syncLocalKeyterms,
+    updateSttConfig,
   };
 }

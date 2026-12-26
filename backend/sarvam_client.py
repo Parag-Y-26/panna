@@ -100,6 +100,8 @@ INTENT_THRESHOLDS: dict[IntentName, float] = {
     "who_is": INTENT_THRESHOLD_DEFAULT,
     "fix_name": INTENT_THRESHOLD_DEFAULT,
     "define_word": INTENT_THRESHOLD_DEFAULT,
+    "create_page": INTENT_THRESHOLD_DEFAULT,
+    "go_to_index": INTENT_THRESHOLD_DEFAULT,
     "pause": INTENT_THRESHOLD_DEFAULT,
     "resume": INTENT_THRESHOLD_DEFAULT,
     "close": INTENT_THRESHOLD_CLOSE,
@@ -121,11 +123,46 @@ STT_ENCODING = "linear16"
 STT_LANGUAGE_CODE = "auto"
 STT_MODE = "codemix"
 MAX_AUDIO_CHUNK_BYTES = 16_000
+# saaras:v4 Realtime expects `or-IN` for Odia, while TTS/Prism/Translate use `od-IN`.
+STT_ODIA_LANGUAGE_CODE = "or-IN"
+
+
+def normalize_outbound_stt_lang_code(language_code: str | None) -> str:
+    """Map Panna's canonical internal language codes to saaras:v4 Realtime codes."""
+    cleaned = (language_code or "").strip()
+    if not cleaned:
+        return STT_LANGUAGE_CODE
+    if cleaned.casefold() == ODIA_LANGUAGE_CODE.casefold():
+        return STT_ODIA_LANGUAGE_CODE
+    return cleaned
+
+
+def normalize_inbound_stt_lang_code(language_code: object) -> str | None:
+    """Map saaras:v4 Realtime language tags back to Panna's canonical internal codes."""
+    if not isinstance(language_code, str):
+        return None
+    cleaned = language_code.strip()
+    if not cleaned:
+        return None
+    if cleaned.casefold() == STT_ODIA_LANGUAGE_CODE.casefold():
+        return ODIA_LANGUAGE_CODE
+    return cleaned
+
+
+def _parse_language_probability(payload: dict[str, Any]) -> float | None:
+    """Extract saaras:v4 detection confidence from `language_confidence` or `language_probability`."""
+    raw = payload.get("language_confidence")
+    if raw is None:
+        raw = payload.get("language_probability")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if value != value:  # NaN
+        return None
+    return max(0.0, min(1.0, value))
 
 ServerEvent = TranscriptEvent | StatusEvent | ErrorEvent
 EventCallback = Callable[[ServerEvent], Awaitable[None]]
-
-PANNA_HINT_PATTERN = re.compile(r"(?<!\w)(panna|पन्ना)(?!\w)", re.IGNORECASE)
 
 ALLOWED_INTENTS: tuple[IntentName, ...] = (
     "story",
@@ -134,87 +171,97 @@ ALLOWED_INTENTS: tuple[IntentName, ...] = (
     "who_is",
     "fix_name",
     "define_word",
+    "create_page",
+    "go_to_index",
     "pause",
     "resume",
     "close",
 )
 
 SUPPORTED_LANGUAGE_CRITERIA: dict[TargetLanguage, str] = {
-    "hi-IN": "Reader asks to explain in Hindi (हिन्दी).",
-    "bn-IN": "Reader asks to explain in Bengali/Bangla (বাংলা).",
-    "gu-IN": "Reader asks to explain in Gujarati (ગુજરાતી).",
-    "kn-IN": "Reader asks to explain in Kannada (ಕನ್ನಡ).",
-    "ml-IN": "Reader asks to explain in Malayalam (മലയാളം).",
-    "mr-IN": "Reader asks to explain in Marathi (मराठी).",
-    "od-IN": "Reader asks to explain in Odia/Oriya (ଓଡ଼ିଆ).",
-    "pa-IN": "Reader asks to explain in Punjabi (ਪੰਜਾਬੀ).",
-    "ta-IN": "Reader asks to explain in Tamil (தமிழ்).",
-    "te-IN": "Reader asks to explain in Telugu (తెలుగు).",
-    "en-IN": "Reader asks to explain in English.",
+    "hi-IN": "The reader wants the assistant to understand or respond in Hindi (हिन्दी).",
+    "bn-IN": "The reader wants the assistant to understand or respond in Bengali/Bangla (বাংলা).",
+    "gu-IN": "The reader wants the assistant to understand or respond in Gujarati (ગુજરાતી).",
+    "kn-IN": "The reader wants the assistant to understand or respond in Kannada (ಕನ್ನಡ).",
+    "ml-IN": "The reader wants the assistant to understand or respond in Malayalam (മലയാളം).",
+    "mr-IN": "The reader wants the assistant to understand or respond in Marathi (मराठी).",
+    "od-IN": "The reader wants the assistant to understand or respond in Odia/Oriya (ଓଡ଼ିଆ).",
+    "pa-IN": "The reader wants the assistant to understand or respond in Punjabi (ਪੰਜਾਬੀ).",
+    "ta-IN": "The reader wants the assistant to understand or respond in Tamil (தமிழ்).",
+    "te-IN": "The reader wants the assistant to understand or respond in Telugu (తెలుగు).",
+    "en-IN": "The reader wants the assistant to understand or respond in English.",
     "unsupported": (
-        "Reader asks for a language outside the 11 supported (e.g. French, Spanish, German, Japanese), "
-        "or names no supported language."
+        "The reader wants a language outside the 11 supported languages (for example French, Spanish, "
+        "German, Japanese), or expresses a language preference without naming any supported language."
     ),
 }
 
+# Semantic speech-act definitions only. Never add fixed trigger words or phrase lists:
+# `sarvam-prism` must infer communicative goal, addressee, and context across scripts.
 INTENT_CRITERIA: dict[IntentName, str] = {
     "story": (
-        "Default. Book prose, narration, or QUOTED CHARACTER DIALOGUE read aloud — EVEN when a character says "
-        "commands like 'Explain yourself!', 'Explain in English,' she whispered, 'Stop!', 'Ruko', or "
-        "'Bas aaj ke liye itna,' kaha dadaji ne. Any quoted speech, dialogue tag (said, asked, whispered, kaha, "
-        "mhanala, म्हणाली), or unsure input belongs here."
+        "Default. The speaker is reading book prose aloud, narrating the story, or voicing in-story "
+        "character dialogue that is NOT addressed to the assistant. Quoted speech, dialogue tags, "
+        "characters giving commands or talking about languages inside the story, and any utterance whose "
+        "addressee is another character or the narrative itself belong here. When genuinely unsure, pick story."
     ),
     "explain": (
-        "The READER (not a character) asks what just happened, for a summary, recap, or explanation "
-        "(e.g. 'Wait, what just happened?', 'Kya hua abhi?', 'Samaaj nahi aaya', 'Ek baar samjhao', 'काय झालं?')."
+        "The reader is addressing the assistant to make sense of the story just read or to see it laid out: "
+        "asking what happened, requesting a recap, summary, or simpler explanation of the scene, or asking "
+        "the assistant to visualize, diagram, map, chart, or draw the characters and relationships from the "
+        "story so far. The communicative goal is understanding or seeing the narrative, not changing "
+        "language, defining one word, or identifying a single character."
     ),
     "change_language": (
-        "The READER explicitly asks to switch explanation language "
-        "(e.g. 'Tamil mein batao', 'Explain in Marathi', 'Switch to Bengali', 'French mein samjhao'). "
-        "NEVER for dialogue inside quotation marks or characters talking about languages."
+        "The reader is addressing the assistant about the language of understanding or response: requesting "
+        "a different explanation language, signaling which language they are speaking or want to hear, or "
+        "expressing frustration that the assistant is not understanding or responding in their language. "
+        "Includes indirect statements and complaints, not only direct imperatives. NEVER for characters "
+        "discussing languages inside the story."
     ),
     "who_is": (
-        "The READER asks who a specific character is "
-        "(e.g. 'Yeh Ravi kaun hai?', 'Who is Meera?', 'Ha Mahesh kon ahe?', 'हा कोण आहे?'). "
-        "NEVER for a character inside the story asking who someone is."
+        "The reader is addressing the assistant to ask about a person or character in the story: who someone "
+        "is, what role they play, or which character is being referred to. The goal is identifying a story "
+        "character, not explaining the plot or defining a word."
     ),
     "fix_name": (
-        "The READER corrects a misspelled or misheard character name "
-        "(e.g. 'It is Raavi, not Ravi', 'Ravi nahi Raavi hai', 'Tyacha naav Suresh ahe, Ramesh nahi'). "
-        "NEVER for dialogue where a character states or lies about their own name."
+        "The reader is addressing the assistant to correct how a character's name is heard, spelled, or "
+        "displayed: stating the right name, rejecting a wrong name, or clarifying pronunciation. The goal is "
+        "repairing a name, not asking who a character is. NEVER for in-story dialogue where a character "
+        "states or lies about their own name."
     ),
     "define_word": (
-        "The READER asks what a word or phrase means "
-        "(e.g. 'What does lantern mean?', 'Lantern ka matlab kya hai?', 'What is the meaning of dhundh?', "
-        "'Ya shabdacha arth kay?'). NEVER for dialogue inside quotation marks."
+        "The reader is addressing the assistant to ask what a particular word or phrase means, as used in "
+        "the story just read, optionally requesting the meaning in a particular language. The goal is "
+        "vocabulary meaning, not plot explanation or character identity."
+    ),
+    "create_page": (
+        "The speaker is addressing the assistant to start a fresh or blank page, turn to a new sheet, or "
+        "begin reading or writing on a separate page. The goal is opening a new page, in any language, "
+        "dialect, script, or Romanized form. NEVER for story prose that merely mentions a page or paper, "
+        "and NEVER for requests to draw, diagram, or visualize the story."
+    ),
+    "go_to_index": (
+        "The speaker is addressing the assistant to view the table of contents, page list, or index of "
+        "pages. The goal is navigating to the index or contents view, in any language, dialect, script, or "
+        "Romanized form. NEVER for story prose that merely mentions an index or list."
     ),
     "pause": (
-        "The READER asks to pause reading/listening briefly "
-        "(e.g. 'Ek minute', 'Hold on, pause', 'Thamba ek minute', 'Pause reading'). "
-        "NEVER for character dialogue like 'Stop!' or 'Ruko!'."
+        "The reader is addressing the assistant to pause or hold the reading/listening briefly. The goal is "
+        "a temporary stop, not ending the book for the day. NEVER for in-story dialogue that says stop or "
+        "wait to another character."
     ),
     "resume": (
-        "The READER asks to continue or resume reading after a pause "
-        "(e.g. 'Chalo, aage padhte hain', 'Let's continue reading', 'Chala pudhe vachuya'). "
-        "Especially when app_state is PAUSED."
+        "The reader is addressing the assistant to continue or resume reading/listening after a pause. "
+        "Especially likely when app_state is PAUSED. The goal is continuing, not starting a new page or "
+        "closing the book."
     ),
     "close": (
-        "The READER clearly asks to stop/close the book for today "
-        "(e.g. 'Bas, aaj ke liye itna', 'Close the book', 'Aaj itkacha bas', 'Done reading for today'). "
-        "In CONFIRM_CLOSE, a clear confirmation like 'yes, close it' maps here. "
-        "NEVER for dialogue tags or characters ending a conversation inside the story."
+        "The reader is addressing the assistant to stop or close the book for today, ending the reading "
+        "session. In CONFIRM_CLOSE, a clear confirmation or refusal of closing maps here. NEVER for "
+        "in-story dialogue or characters ending a conversation inside the story."
     ),
 }
-
-
-def companion_hint_pattern(companion_name: str) -> re.Pattern[str]:
-    """Match the companion's wake-word (custom name or default 'Panna'/'पन्ना')."""
-    names = {"panna", "पन्ना"}
-    cleaned = (companion_name or "").strip()
-    if cleaned:
-        names.add(cleaned.casefold())
-    escaped = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    return re.compile(rf"(?<!\w)({escaped})(?!\w)", re.IGNORECASE)
 
 
 def build_intent_criteria(companion_name: str = "Panna") -> dict[IntentName, str]:
@@ -433,12 +480,14 @@ def build_saaras_ws_url(
     keyterms: Iterable[str] | None = None,
     *,
     model: str = SARVAM_STT_MODEL,
+    language_code: str = STT_LANGUAGE_CODE,
+    mode: str = STT_MODE,
 ) -> str:
     """Build the Sarvam saaras:v4 realtime STT WebSocket URL with optional keyterms."""
     params: dict[str, str] = {
         "model": model,
-        "language_code": STT_LANGUAGE_CODE,
-        "mode": STT_MODE,
+        "language_code": normalize_outbound_stt_lang_code(language_code),
+        "mode": mode if mode in ("codemix", "transcribe") else STT_MODE,
         "sample_rate": str(STT_SAMPLE_RATE),
         "encoding": STT_ENCODING,
     }
@@ -493,11 +542,16 @@ def parse_upstream_event(
         text = payload.get("text")
         if not isinstance(text, str):
             return None, last_final_monotonic
+        detected_language = normalize_inbound_stt_lang_code(
+            payload.get("language") or payload.get("language_code")
+        )
         return (
             TranscriptEvent(
                 type="partial",
                 text=text,
                 pause_ms=0,
+                language_code=detected_language,
+                language_probability=_parse_language_probability(payload),
                 timestamp=utc_now_iso(),
             ),
             last_final_monotonic,
@@ -515,11 +569,16 @@ def parse_upstream_event(
             if last_final_monotonic is None
             else max(0, int((now_monotonic - last_final_monotonic) * 1000))
         )
+        detected_language = normalize_inbound_stt_lang_code(
+            payload.get("language") or payload.get("language_code")
+        )
         return (
             TranscriptEvent(
                 type="final",
                 text=cleaned_text,
                 pause_ms=pause_ms,
+                language_code=detected_language,
+                language_probability=_parse_language_probability(payload),
                 timestamp=utc_now_iso(),
             ),
             now_monotonic,
@@ -553,10 +612,14 @@ class SaarasRealtimeProxy:
         emit_event: EventCallback,
         model: str = SARVAM_STT_MODEL,
         keyterms: Iterable[str] | None = None,
+        language_code: str | None = STT_LANGUAGE_CODE,
+        mode: str = STT_MODE,
     ) -> None:
         self._api_key = api_key
         self._emit_event = emit_event
         self._model = model
+        self._language_code = normalize_outbound_stt_lang_code(language_code)
+        self._mode = mode if mode in ("codemix", "transcribe") else STT_MODE
         self._keyterms: list[str] = sanitize_keyterms(keyterms or [])
         self._ws: ClientConnection | None = None
         self._reader_task: asyncio.Task[None] | None = None
@@ -581,7 +644,12 @@ class SaarasRealtimeProxy:
 
         await self._close_socket(previous_ws, previous_task)
 
-        url = build_saaras_ws_url(keyterms_snapshot, model=self._model)
+        url = build_saaras_ws_url(
+            keyterms_snapshot,
+            model=self._model,
+            language_code=self._language_code,
+            mode=self._mode,
+        )
         headers = {"api-subscription-key": self._api_key}
         try:
             upstream = await ws_connect(
@@ -642,37 +710,110 @@ class SaarasRealtimeProxy:
         async with self._connect_lock:
             return await self._connect_unlocked()
 
-    async def update_keyterms(self, keyterms: Iterable[str]) -> bool:
-        """Update keyterms live via `config.update` without tearing down the upstream socket.
+    async def update_keyterms(
+        self,
+        keyterms: Iterable[str],
+        *,
+        language_code: str | None = None,
+        mode: str | None = None,
+    ) -> bool:
+        """Update keyterms (and optionally language/mode) live via `config.update`.
 
         Falls back to a reconnect only when no upstream socket is open (e.g. after an
         unexpected drop). Never emits a `reconnecting` status for a normal keyterm update.
         """
         sanitized = sanitize_keyterms(keyterms)
+        normalized_language = (
+            normalize_outbound_stt_lang_code(language_code)
+            if language_code is not None
+            else None
+        )
+        normalized_mode = mode if mode in ("codemix", "transcribe") else None
         async with self._connect_lock:
             async with self._lock:
                 if self._closed:
                     return False
-                if sanitized == self._keyterms and self._ws is not None:
+                language_changed = (
+                    normalized_language is not None
+                    and normalized_language != self._language_code
+                )
+                mode_changed = normalized_mode is not None and normalized_mode != self._mode
+                if (
+                    sanitized == self._keyterms
+                    and not language_changed
+                    and not mode_changed
+                    and self._ws is not None
+                ):
                     return True
                 self._keyterms = sanitized
+                if normalized_language is not None:
+                    self._language_code = normalized_language
+                if normalized_mode is not None:
+                    self._mode = normalized_mode
                 ws = self._ws
 
             if ws is not None:
-                payload = json.dumps(
-                    {
-                        "event": "config.update",
-                        "keyterms": json.dumps(
-                            sanitized, ensure_ascii=False, separators=(",", ":")
-                        ),
-                    },
-                    separators=(",", ":"),
-                )
+                update_payload: dict[str, Any] = {
+                    "event": "config.update",
+                    "keyterms": json.dumps(
+                        sanitized, ensure_ascii=False, separators=(",", ":")
+                    ),
+                }
+                if normalized_language is not None:
+                    update_payload["language_code"] = normalized_language
+                if normalized_mode is not None:
+                    update_payload["mode"] = normalized_mode
+                payload = json.dumps(update_payload, separators=(",", ":"))
                 try:
                     await ws.send(payload)
                     return True
                 except (WebSocketException, OSError):
                     # Socket died mid-update; fall through to a clean reconnect.
+                    pass
+
+            return await self._connect_unlocked()
+
+    async def update_config(
+        self,
+        *,
+        language_code: str | None = None,
+        mode: str | None = None,
+    ) -> bool:
+        """Send a mid-session `config.update` for language/mode without touching keyterms.
+
+        `saaras:v4` applies `language_code`/`mode` at the next utterance boundary.
+        Sending `language_code="auto"` re-arms auto-LID and resets the sticky language,
+        so an explicit call always emits the frame even when the value is unchanged.
+        """
+        normalized_language = (
+            normalize_outbound_stt_lang_code(language_code)
+            if language_code is not None
+            else None
+        )
+        normalized_mode = mode if mode in ("codemix", "transcribe") else None
+        if normalized_language is None and normalized_mode is None:
+            return True
+        async with self._connect_lock:
+            async with self._lock:
+                if self._closed:
+                    return False
+                if normalized_language is not None:
+                    self._language_code = normalized_language
+                if normalized_mode is not None:
+                    self._mode = normalized_mode
+                ws = self._ws
+
+            if ws is not None:
+                update_payload: dict[str, Any] = {"event": "config.update"}
+                if normalized_language is not None:
+                    update_payload["language_code"] = normalized_language
+                if normalized_mode is not None:
+                    update_payload["mode"] = normalized_mode
+                payload = json.dumps(update_payload, separators=(",", ":"))
+                try:
+                    await ws.send(payload)
+                    return True
+                except (WebSocketException, OSError):
                     pass
 
             return await self._connect_unlocked()
@@ -935,40 +1076,59 @@ def build_prism_intent_payload(
     character_options: list[tuple[str, str]] | None = None,
     model: str = SARVAM_PRISM_MODEL,
     companion_name: str = "Panna",
+    detected_language: str | None = None,
+    language_probability: float | None = None,
+    recent_context: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a strict POST /v2/systemone payload with zero forbidden/unknown keys."""
     companion = (companion_name or "Panna").strip() or "Panna"
-    panna_mentioned = bool(companion_hint_pattern(companion).search(current_sentence))
     known_names = [label for _, label in (character_options or [])]
+    context_lines = [
+        item.strip()[:500]
+        for item in (recent_context or [])
+        if isinstance(item, str) and item.strip()
+    ][-3:]
 
     state: dict[str, Any] = {
         "current_sentence": current_sentence,
         "previous_two_sentences": previous_two_sentences[-2:],
         "pause_ms": max(0, pause_ms),
         "app_state": app_state,
-        "panna_mentioned": panna_mentioned,
         "known_characters": known_names,
     }
+    if context_lines:
+        state["recent_context"] = context_lines
+    normalized_detected = normalize_inbound_stt_lang_code(detected_language)
+    if normalized_detected:
+        state["detected_language"] = normalized_detected
+    if language_probability is not None:
+        state["language_probability"] = max(0.0, min(1.0, float(language_probability)))
 
     questions: dict[str, Any] = {
         "intent": {
             "type": "choice",
             "instructions": (
-                "Decide what the reader just said during a live read-aloud book session. "
-                f"Saying '{companion}' is an optional contextual hint that the reader is addressing the app, "
-                "never required. Understand natural phrasing in English, all 10 Indian languages "
-                "(Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu), "
-                "and Hinglish. Treat quotation marks, narrative prose, or characters speaking commands "
-                "inside the story strictly as 'story'. When unsure, pick 'story'."
+                "Decide what the speaker just said during a live read-aloud book session. "
+                f"The assistant is named '{companion}'; the speaker may address it directly or not at all. "
+                "Classify by communicative goal, speech act, and addressee — is the speaker talking to the "
+                "assistant or narrating story prose? Utterances may arrive in Devanagari, any other Indic "
+                "script, English, code-mixed Hinglish/Minglish, or Romanized transliteration because speech "
+                "recognition can drift scripts; evaluate the underlying meaning regardless of script. "
+                "Use recent_context and pause_ms to tell a short assistant-directed instruction after a pause "
+                "from ongoing narration. The assistant can draw a story map (a diagram of characters and "
+                "relationships) when the reader asks to see, visualize, diagram, or map the story. "
+                "Treat quotation marks, narrative prose, dialogue tags, and characters "
+                "speaking commands inside the story strictly as 'story'. When genuinely unsure, pick 'story'."
             ),
             "criteria": build_intent_criteria(companion),
         },
         "target_language": {
             "type": "choice",
             "instructions": (
-                "If the reader explicitly asks to change the explanation language, pick the requested "
-                "language code. If the requested language is not in the 11 supported languages or no "
-                "supported language is specified, pick 'unsupported'."
+                "If the reader is asking the assistant to understand or respond in a particular language, "
+                "or asking for a word meaning in a particular language, pick that language code. If the "
+                "requested language is not in the 11 supported languages or no supported language is "
+                "specified, pick 'unsupported'."
             ),
             "criteria": dict(SUPPORTED_LANGUAGE_CRITERIA),
         },
@@ -985,7 +1145,7 @@ def build_prism_intent_payload(
             questions["target_character"] = {
                 "type": "choice",
                 "instructions": (
-                    "If the reader is asking 'who is this character?', pick the referenced character ID; "
+                    "If the reader is asking about a specific known character, pick that character ID; "
                     "otherwise pick 'none'."
                 ),
                 "criteria": char_criteria,
@@ -1005,6 +1165,8 @@ def parse_prism_intent_response(
     threshold: float = DEFAULT_INTENT_CONFIDENCE_THRESHOLD,
     character_options: list[tuple[str, str]] | None = None,
     companion_name: str = "Panna",
+    detected_language: str | None = None,
+    language_probability: float | None = None,
 ) -> IntentResponse:
     """Validate Prism probabilities and apply the confidence fallback threshold."""
     answers = data.get("answers")
@@ -1039,6 +1201,11 @@ def parse_prism_intent_response(
         else:
             target_lang = "unsupported"
             target_lang_conf = lang_conf
+    elif final_intent == "define_word":
+        lang_choice, lang_conf, _ = _extract_choice_answer(answers, "target_language")
+        if lang_choice in SUPPORTED_LANGUAGE_CRITERIA and lang_choice != "unsupported":
+            target_lang = lang_choice  # type: ignore[assignment]
+            target_lang_conf = lang_conf
 
     target_char_id: str | None = None
     target_char_name: str | None = None
@@ -1050,6 +1217,13 @@ def parse_prism_intent_response(
             target_char_id = char_choice
             target_char_name = char_lookup[char_choice]
             target_char_conf = char_conf
+
+    normalized_detected = normalize_inbound_stt_lang_code(detected_language)
+    normalized_probability = (
+        max(0.0, min(1.0, float(language_probability)))
+        if language_probability is not None
+        else None
+    )
 
     return IntentResponse(
         intent=final_intent,
@@ -1063,7 +1237,8 @@ def parse_prism_intent_response(
         target_character=target_char_name,
         target_character_id=target_char_id,
         target_character_confidence=target_char_conf,
-        panna_mentioned=bool(companion_hint_pattern(companion_name).search(current_sentence)),
+        detected_language=normalized_detected,
+        language_probability=normalized_probability,
     )
 
 
@@ -1080,6 +1255,9 @@ async def classify_intent(
     timeout: float = 15.0,
     client: httpx.AsyncClient | None = None,
     companion_name: str = "Panna",
+    detected_language: str | None = None,
+    language_probability: float | None = None,
+    recent_context: list[str] | None = None,
 ) -> IntentResponse:
     """Classify one finalized utterance via sarvam-prism POST /v2/systemone."""
     payload = build_prism_intent_payload(
@@ -1090,6 +1268,9 @@ async def classify_intent(
         character_options=character_options,
         model=model,
         companion_name=companion_name,
+        detected_language=detected_language,
+        language_probability=language_probability,
+        recent_context=recent_context,
     )
     try:
         async with _http_client_scope(client, timeout) as (http_client, request_timeout):
@@ -1133,6 +1314,8 @@ async def classify_intent(
         threshold=threshold,
         character_options=character_options,
         companion_name=companion_name,
+        detected_language=detected_language,
+        language_probability=language_probability,
     )
 
 
@@ -1625,13 +1808,13 @@ async def classify_close_confirmation(
                 "type": "choice",
                 "instructions": (
                     "Panna just asked the reader to confirm closing the book. "
-                    "Understand natural yes/no answers in English, Hindi, Marathi, Hinglish, "
-                    "or any of the 10 Indian languages. Pick 'yes' only on clear confirmation; "
-                    "when unsure pick 'unclear'."
+                    "Understand natural yes/no answers in English, all 10 Indian languages, "
+                    "code-mixed Hinglish/Minglish, or Romanized transliteration regardless of script. "
+                    "Pick 'yes' only on clear confirmation; when unsure pick 'unclear'."
                 ),
                 "criteria": {
-                    "yes": "Clear confirmation to close the book now (e.g. 'yes', 'haan band karo', 'ho band kara', 'done').",
-                    "no": "Reader declines or wants to continue reading (e.g. 'no', 'nahi abhi nahi', 'keep reading', 'chalu theva').",
+                    "yes": "The reader clearly confirms closing the book now.",
+                    "no": "The reader declines or wants to continue reading.",
                     "unclear": "Ambiguous, unrelated speech, or quoted story text.",
                 },
             }

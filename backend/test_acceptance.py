@@ -6,7 +6,7 @@ Usage:
 
 Honesty rule:
 - Offline structural, invariant, resilience, and security checks run always.
-- Live Sarvam API checks (eval_prism >= 36/40, 11-language story JSON & Bulbul TTS,
+- Live Sarvam API checks (eval_prism >= 65/74, 11-language story JSON & Bulbul TTS,
   3-paragraph live merge, Tamil redraw) run ONLY when SARVAM_API_KEY is set in backend/.env.
   When the key is missing, those rows print SKIP/PENDING — never a fabricated PASS.
 """
@@ -135,10 +135,16 @@ def _check_security_and_no_audio(api_key: str | None) -> CheckResult:
             issues.append(f"<button> element found in {file_path.relative_to(REPO_ROOT)}")
         # Text-only localStorage persistence is allowed (chapterStorage.ts); audio/blob
         # persistence and other browser storage are forbidden everywhere.
+        # Test files and the Vitest DOM shim may reference localStorage for setup/assertions.
+        is_test_or_shim = ".test." in file_path.name or file_path.name == "setup.ts"
         for storage_tok in ("sessionStorage", "indexedDB"):
-            if storage_tok in text:
+            if storage_tok in text and not is_test_or_shim:
                 issues.append(f"{storage_tok} found in {file_path.relative_to(REPO_ROOT)}")
-        if "localStorage" in text and file_path.name not in ("chapterStorage.ts", "chapterStorage.test.ts"):
+        if (
+            "localStorage" in text
+            and file_path.name not in ("chapterStorage.ts", "chapterStorage.test.ts")
+            and not is_test_or_shim
+        ):
             issues.append(f"localStorage outside chapterStorage.ts in {file_path.relative_to(REPO_ROOT)}")
         if file_path.name == "chapterStorage.ts":
             # Strip comments so prose like "never stores audio" doesn't trip the scan.
@@ -799,7 +805,7 @@ def _check_ws_origin_caps_and_controls() -> CheckResult:
     class _FakeProxy:
         update_calls = 0
 
-        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+        def __init__(self, *, api_key, emit_event, model, keyterms=None, language_code=None, mode=None) -> None:
             self._emit_event = emit_event
 
         async def connect(self) -> bool:
@@ -808,7 +814,7 @@ def _check_ws_origin_caps_and_controls() -> CheckResult:
         async def send_audio(self, pcm_bytes: bytes) -> None:
             return None
 
-        async def update_keyterms(self, keyterms) -> bool:
+        async def update_keyterms(self, keyterms, *, language_code=None) -> bool:
             _FakeProxy.update_calls += 1
             return True
 
@@ -981,7 +987,7 @@ def _check_session_id_isolation() -> CheckResult:
     )
 
     class _NoopProxy:
-        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+        def __init__(self, *, api_key, emit_event, model, keyterms=None, language_code=None, mode=None) -> None:
             pass
 
         async def connect(self) -> bool:
@@ -1487,7 +1493,7 @@ def _check_phase4_perimeter_and_pooling() -> CheckResult:
 
     # 3. Missing Origin rejected with 1008 in production, allowed in dev.
     class _NoopProxy:
-        def __init__(self, *, api_key, emit_event, model, keyterms=None) -> None:
+        def __init__(self, *, api_key, emit_event, model, keyterms=None, language_code=None, mode=None) -> None:
             pass
 
         async def connect(self) -> bool:
@@ -1601,7 +1607,7 @@ async def _check_live_prism_eval(api_key: str, model: str, threshold: float) -> 
     wait_explain_ok = False
     tamil_intent_ok = False
 
-    for case in eval_prism.EVAL_CASES:
+    for case in eval_prism.ALL_EVAL_CASES:
         res = await sarvam_client.classify_intent(
             api_key=api_key,
             current_sentence=case.current_sentence,
@@ -1651,10 +1657,10 @@ async def _check_live_prism_eval(api_key: str, model: str, threshold: float) -> 
     )
     results.append(
         CheckResult(
-            f"eval_prism >= 36/{len(eval_prism.EVAL_CASES)} & 0 false closes",
+            f"eval_prism >= 65/{len(eval_prism.ALL_EVAL_CASES)} & 0 false closes",
             "live",
-            "PASS" if (correct >= 36 and false_closes == 0) else "FAIL",
-            f"score={correct}/{len(eval_prism.EVAL_CASES)}, false_closes={false_closes}",
+            "PASS" if (correct >= 65 and false_closes == 0) else "FAIL",
+            f"score={correct}/{len(eval_prism.ALL_EVAL_CASES)}, false_closes={false_closes}",
         )
     )
     return results
@@ -1754,14 +1760,14 @@ async def _run_all() -> int:
         rc = eval_prism.run_dry_run_checks(settings.intent_confidence_threshold)
         results.append(
             CheckResult(
-                "eval_prism 41-case dataset & schema",
+                "eval_prism 74-case dataset & schema",
                 "offline",
                 "PASS" if rc == 0 else "FAIL",
-                "41 unique cases, 10 adversarial, od-IN verified",
+                "74 unique cases, 16 adversarial, od-IN verified",
             )
         )
     except Exception as exc:  # noqa: BLE001 - acceptance matrix records check failure
-        results.append(CheckResult("eval_prism 41-case dataset & schema", "offline", "FAIL", str(exc)))
+        results.append(CheckResult("eval_prism 74-case dataset & schema", "offline", "FAIL", str(exc)))
 
     if settings.has_api_key and settings.sarvam_api_key:
         results.extend(
@@ -1779,7 +1785,7 @@ async def _run_all() -> int:
             "Live: 'explain in English' dialogue -> story",
             "Live: 'Wait, what just happened?' -> explain",
             "Live: 'Tamil mein batao' -> ta-IN redraw",
-            "Live: eval_prism >= 36/40 & 0 false closes",
+            "Live: eval_prism >= 65/74 & 0 false closes",
             "Live: 11 languages (105B JSON + Bulbul WAV)",
         ):
             results.append(

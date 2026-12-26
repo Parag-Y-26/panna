@@ -7,6 +7,7 @@ import type {
   ExplanationLanguage,
   IntentRequest,
   IntentResponse,
+  PageRecord,
   PannaView,
   RecallFeedbackResponse,
   RecallStartResponse,
@@ -17,15 +18,18 @@ import type {
   StoryLanguageResponse,
   StoryWhoIsResponse,
   TranscriptLine,
+  WordNote,
 } from '../types/panna';
 import {
   clearChapterState,
+  derivePageTitle,
   loadChapterState,
   loadReaderProfile,
   saveChapterState,
   saveReaderProfile,
 } from '../lib/chapterStorage';
 import { useAudioStream } from './useAudioStream';
+import { findWordLineId } from '../lib/wordHighlight';
 
 const FADE_REMOVE_DELAY_MS = 460;
 
@@ -98,28 +102,6 @@ export function storyLinesFromSaved(lines: TranscriptLine[]): TranscriptLine[] {
   return lines.filter((line) => line.status === 'story');
 }
 
-/** Extract the target word from a spoken "what does X mean?" style utterance. */
-export function extractWordToDefine(utterance: string): string {
-  const cleaned = utterance.trim();
-  const patterns = [
-    /what\s+does\s+["'“]?([^"'”]+?)["'”]?\s+mean/i,
-    /what\s+is\s+the\s+meaning\s+of\s+["'“]?([^"'”]+?)["'”]?[?.!]?$/i,
-    /meaning\s+of\s+["'“]?([^"'”]+?)["'”]?[?.!]?$/i,
-    /["'“]?([^"'”]+?)["'”]?\s+(?:ka|ki|ke|cha|chi|che|no|ni)\s+matlab/i,
-    /["'“]?([^"'”]+?)["'”]?\s+(?:ka|ki|cha|chi)\s+arth/i,
-    /(?:^|\s)["'“]?([^\s"'”]+)["'”]?\s+arth\s+(?:kay|kya|ahe|aahe)/i,
-  ];
-  for (const pattern of patterns) {
-    const match = cleaned.match(pattern);
-    if (match && match[1] && match[1].trim()) {
-      return match[1].trim().slice(0, 120);
-    }
-  }
-  // Fallback: last meaningful token.
-  const tokens = cleaned.replace(/[?.!,]/g, ' ').split(/\s+/).filter(Boolean);
-  return (tokens[tokens.length - 1] ?? cleaned).slice(0, 120);
-}
-
 // Localized "Previously…" recap prefix for reopening a saved chapter.
 const PREVIOUSLY_PREFIX: Record<ExplanationLanguage, string> = {
   'hi-IN': 'पहले तक — ',
@@ -155,18 +137,50 @@ const EMPTY_STORY_GRAPH: StoryGraph = {
   summary_lines: [],
 };
 
+let pageIdCounter = 0;
+
+function createPageRecord(pageNumber: number, lines: TranscriptLine[] = []): PageRecord {
+  const now = new Date().toISOString();
+  pageIdCounter += 1;
+  return {
+    id: `page-${pageNumber}-${pageIdCounter}`,
+    pageNumber,
+    title: derivePageTitle(lines),
+    lines,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function withActivePageLines(state: PannaState, lines: TranscriptLine[]): PannaState {
+  const pages = state.pages.map((page) =>
+    page.id === state.activePageId
+      ? { ...page, lines, title: derivePageTitle(lines), updatedAt: new Date().toISOString() }
+      : page
+  );
+  return { ...state, finalLines: lines, pages };
+}
+
+/** Drop transient pending/fading command lines so they never linger on a page. */
+function stripTransientLines(lines: TranscriptLine[]): TranscriptLine[] {
+  return lines.filter((line) => line.status === 'story');
+}
+
 interface PannaState {
   view: PannaView;
   dotState: DotState;
   appState: AppStateName;
   explanationLanguage: ExplanationLanguage;
   finalLines: TranscriptLine[];
+  pages: PageRecord[];
+  activePageId: string;
   partialText: string;
   storyGraph: StoryGraph;
   focusedCharacterId: string | null;
   focusedExplanation: string | null;
   connectionNotice: string | null;
   evidenceLineId: string | null;
+  wordNote: WordNote | null;
   lockedNameOverrides: Record<string, string>;
   companionName: string;
 }
@@ -191,9 +205,23 @@ export type PannaAction =
   | { type: 'WAKE' }
   | { type: 'INTERRUPT_TO_READING' }
   | { type: 'SET_NOTICE'; notice: string | null }
+  | { type: 'SET_CONNECTION_NOTICE'; notice: string | null }
   | { type: 'SET_EVIDENCE_LINE'; lineId: string | null }
-  | { type: 'RESTORE_CHAPTER'; finalLines: TranscriptLine[]; storyGraph: StoryGraph; explanationLanguage: ExplanationLanguage; lockedNameOverrides?: Record<string, string> }
+  | { type: 'SET_WORD_NOTE'; note: WordNote | null }
+  | { type: 'CREATE_PAGE' }
+  | { type: 'SELECT_PAGE'; pageId: string }
+  | { type: 'OPEN_INDEX' }
+  | { type: 'RESTORE_CHAPTER'; finalLines: TranscriptLine[]; storyGraph: StoryGraph; explanationLanguage: ExplanationLanguage; lockedNameOverrides?: Record<string, string>; pages?: PageRecord[]; activePageId?: string }
   | { type: 'STATUS_CONNECTED' };
+
+const INITIAL_PAGE: PageRecord = {
+  id: 'page-1',
+  pageNumber: 1,
+  title: '',
+  lines: [],
+  createdAt: '1970-01-01T00:00:00.000Z',
+  updatedAt: '1970-01-01T00:00:00.000Z',
+};
 
 export const INITIAL_STATE: PannaState = {
   view: 'cover',
@@ -201,12 +229,15 @@ export const INITIAL_STATE: PannaState = {
   appState: 'READING',
   explanationLanguage: 'hi-IN',
   finalLines: [],
+  pages: [INITIAL_PAGE],
+  activePageId: INITIAL_PAGE.id,
   partialText: '',
   storyGraph: EMPTY_STORY_GRAPH,
   focusedCharacterId: null,
   focusedExplanation: null,
   connectionNotice: null,
   evidenceLineId: null,
+  wordNote: null,
   companionName: 'Panna',
   lockedNameOverrides: {},
 };
@@ -225,15 +256,15 @@ function createSessionId(): string {
  * to the printed page so the newly spoken line is visible (never while Panna is speaking).
  */
 export function shouldAutoReturnToReading(view: PannaView, dotState: DotState): boolean {
-  return view === 'map' && dotState !== 'speaking';
+  return (view === 'map' || view === 'index') && dotState !== 'speaking';
 }
 
 /**
- * Quiet tap-to-fold: while listening on the story map, a single tap returns to the page.
+ * Quiet tap-to-fold: while listening on the story map or index, a single tap returns to the page.
  * Tap-while-speaking stays reserved for TTS barge-in interruption.
  */
 export function shouldFoldMapOnTap(view: PannaView, dotState: DotState): boolean {
-  return view === 'map' && dotState === 'listening';
+  return (view === 'map' || view === 'index') && dotState === 'listening';
 }
 
 /**
@@ -276,12 +307,16 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         ...state,
         companionName: action.name,
       };
-    case 'CLOSE_TO_COVER':
+    case 'CLOSE_TO_COVER': {
+      const freshPage = createPageRecord(1);
       return {
         ...INITIAL_STATE,
         explanationLanguage: state.explanationLanguage,
         companionName: state.companionName,
+        pages: [freshPage],
+        activePageId: freshPage.id,
       };
+    }
     case 'SET_VIEW':
       return {
         ...state,
@@ -308,22 +343,102 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
       };
     case 'FINAL_LINE':
       return {
-        ...state,
+        ...withActivePageLines(state, [...state.finalLines, action.line]),
         partialText: '',
-        finalLines: [...state.finalLines, action.line],
       };
     case 'MARK_LINE_STATUS':
-      return {
-        ...state,
-        finalLines: state.finalLines.map((line) =>
+      return withActivePageLines(
+        state,
+        state.finalLines.map((line) =>
           line.id === action.id ? { ...line, status: action.status } : line
-        ),
-      };
+        )
+      );
     case 'REMOVE_LINE':
+      return withActivePageLines(
+        state,
+        state.finalLines.filter((line) => line.id !== action.id)
+      );
+    case 'CREATE_PAGE': {
+      const nextNumber =
+        state.pages.reduce((max, page) => Math.max(max, page.pageNumber), 0) + 1;
+      const freshPage = createPageRecord(nextNumber);
+      const cleanedPages = state.pages.map((page) =>
+        page.id === state.activePageId
+          ? {
+              ...page,
+              lines: stripTransientLines(page.lines),
+              title: derivePageTitle(stripTransientLines(page.lines)),
+            }
+          : page
+      );
       return {
         ...state,
-        finalLines: state.finalLines.filter((line) => line.id !== action.id),
+        view: 'reading',
+        appState: 'READING',
+        dotState: 'listening',
+        partialText: '',
+        focusedCharacterId: null,
+        focusedExplanation: null,
+        connectionNotice: null,
+        evidenceLineId: null,
+        wordNote: null,
+        pages: [...cleanedPages, freshPage],
+        activePageId: freshPage.id,
+        finalLines: [],
       };
+    }
+    case 'SELECT_PAGE': {
+      const target = state.pages.find((page) => page.id === action.pageId);
+      if (!target) {
+        return state;
+      }
+      const cleanedPages = state.pages.map((page) =>
+        page.id === state.activePageId
+          ? {
+              ...page,
+              lines: stripTransientLines(page.lines),
+              title: derivePageTitle(stripTransientLines(page.lines)),
+            }
+          : page
+      );
+      return {
+        ...state,
+        view: 'reading',
+        appState: 'READING',
+        dotState: 'listening',
+        partialText: '',
+        focusedCharacterId: null,
+        focusedExplanation: null,
+        connectionNotice: null,
+        evidenceLineId: null,
+        wordNote: null,
+        pages: cleanedPages,
+        activePageId: target.id,
+        finalLines: target.lines,
+      };
+    }
+    case 'OPEN_INDEX': {
+      const cleanedPages = state.pages.map((page) =>
+        page.id === state.activePageId
+          ? {
+              ...page,
+              lines: stripTransientLines(page.lines),
+              title: derivePageTitle(stripTransientLines(page.lines)),
+            }
+          : page
+      );
+      return {
+        ...state,
+        view: 'index',
+        partialText: '',
+        focusedCharacterId: null,
+        focusedExplanation: null,
+        connectionNotice: null,
+        wordNote: null,
+        pages: cleanedPages,
+        finalLines: stripTransientLines(state.finalLines),
+      };
+    }
     case 'SET_APP_STATE':
       return {
         ...state,
@@ -380,8 +495,10 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         focusedExplanation: null,
         connectionNotice: null,
         evidenceLineId: null,
+        wordNote: null,
       };
     case 'SET_NOTICE':
+    case 'SET_CONNECTION_NOTICE':
       return {
         ...state,
         connectionNotice: action.notice,
@@ -391,14 +508,37 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         ...state,
         evidenceLineId: action.lineId,
       };
-    case 'RESTORE_CHAPTER':
+    case 'SET_WORD_NOTE':
+      return {
+        ...state,
+        wordNote: action.note,
+      };
+    case 'RESTORE_CHAPTER': {
+      const restoredPages =
+        action.pages && action.pages.length > 0
+          ? action.pages
+          : [
+              {
+                ...createPageRecord(1, action.finalLines),
+                id: 'page-1',
+                pageNumber: 1,
+                title: derivePageTitle(action.finalLines),
+              },
+            ];
+      const activePageId =
+        action.activePageId && restoredPages.some((page) => page.id === action.activePageId)
+          ? action.activePageId
+          : restoredPages[0].id;
+      const activePage = restoredPages.find((page) => page.id === activePageId) ?? restoredPages[0];
       return {
         ...state,
         view: 'reading',
         appState: 'READING',
         dotState: 'listening',
         explanationLanguage: action.explanationLanguage,
-        finalLines: action.finalLines,
+        finalLines: activePage.lines,
+        pages: restoredPages,
+        activePageId,
         storyGraph: action.storyGraph,
         lockedNameOverrides: action.lockedNameOverrides ?? {},
         partialText: '',
@@ -406,7 +546,9 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
         focusedExplanation: null,
         connectionNotice: null,
         evidenceLineId: null,
+        wordNote: null,
       };
+    }
     case 'STATUS_CONNECTED':
       return {
         ...state,
@@ -421,7 +563,7 @@ export function pannaReducer(state: PannaState, action: PannaAction): PannaState
   }
 }
 
-class ApiError extends Error {
+export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfter: number | null;
@@ -447,7 +589,7 @@ function parseRetryAfter(headerValue: string | null): number | null {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
 }
 
-function formatWhisperError(err: unknown, fallback: string): string {
+export function formatWhisperError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     if (err.status === 413 || err.code === 'session_limit_exceeded') {
       return 'This chapter is full — close the book when you are ready for a fresh page.';
@@ -456,6 +598,18 @@ function formatWhisperError(err: unknown, fallback: string): string {
       return err.retryAfter !== null
         ? `Pausing briefly — please wait ${err.retryAfter}s before trying again.`
         : 'Pausing briefly — please wait a moment before trying again.';
+    }
+    if (err.status === 401 || err.code === 'invalid_api_key' || err.code === 'invalid_key') {
+      return 'Your Sarvam API key was rejected — update it on the flyleaf, then try again.';
+    }
+    if (err.status === 503 || err.code === 'missing_api_key') {
+      return 'Add your Sarvam API key on the flyleaf or in backend/.env, then try again.';
+    }
+    if (err.code === 'invalid_llm_json') {
+      return 'The companion’s analysis came back unclear — kept text on page.';
+    }
+    if (err.status === 502 || err.code.startsWith('prism_') || err.code === 'llm_http_error') {
+      return 'The companion’s analysis is temporarily unavailable — kept text on page.';
     }
   }
   return fallback;
@@ -500,12 +654,15 @@ export interface UsePannaMachineResult {
   appState: AppStateName;
   explanationLanguage: ExplanationLanguage;
   finalLines: TranscriptLine[];
+  pages: PageRecord[];
+  activePageId: string;
   partialText: string;
   storyGraph: StoryGraph;
   focusedCharacterId: string | null;
   focusedExplanation: string | null;
   connectionNotice: string | null;
   evidenceLineId: string | null;
+  wordNote: WordNote | null;
   lockedNameOverrides: Record<string, string>;
   companionName: string;
   silenceMs: number;
@@ -516,6 +673,9 @@ export interface UsePannaMachineResult {
   onFlyleafConfigured: (companionName: string) => void;
   openFlyleaf: () => void;
   cancelFlyleaf: () => void;
+  selectPage: (pageId: string) => void;
+  createPage: () => void;
+  openIndex: () => void;
 }
 
 export function usePannaMachine(): UsePannaMachineResult {
@@ -641,20 +801,27 @@ export function usePannaMachine(): UsePannaMachineResult {
     };
   }, []);
 
-  // Persist text-only chapter state (never audio) whenever it changes.
+  // Persist text-only multi-page state (never audio) whenever it changes.
   useEffect(() => {
-    if (state.view === 'cover' && state.finalLines.length === 0 && state.storyGraph.characters.length === 0) {
+    const hasAnyLines = state.pages.some((page) => page.lines.length > 0);
+    if (
+      state.view === 'cover' &&
+      !hasAnyLines &&
+      state.storyGraph.characters.length === 0
+    ) {
       return;
     }
     saveChapterState({
-      version: 1,
-      finalLines: state.finalLines,
+      version: 2,
+      pages: state.pages,
+      activePageId: state.activePageId,
       storyGraph: state.storyGraph,
       lockedNameOverrides: state.lockedNameOverrides,
       explanationLanguage: state.explanationLanguage,
     });
   }, [
-    state.finalLines,
+    state.pages,
+    state.activePageId,
     state.storyGraph,
     state.lockedNameOverrides,
     state.explanationLanguage,
@@ -1037,6 +1204,8 @@ export function usePannaMachine(): UsePannaMachineResult {
             dispatch({ type: 'SET_STORY_GRAPH', graph: langRes.story_graph });
             syncLockedOverrides(langRes.locked_name_overrides ?? {});
             dispatch({ type: 'SET_NOTICE', notice: langRes.warning ?? null });
+            // Re-arm saaras:v4 auto-LID so the sticky language resets after an explicit switch.
+            audioRef.current?.updateSttConfig({ languageCode: 'auto' });
             if (langRes.story_graph.characters.length > 0 && stateRef.current.view === 'map') {
               dispatch({ type: 'SET_VIEW', view: 'map' });
             }
@@ -1173,15 +1342,39 @@ export function usePannaMachine(): UsePannaMachineResult {
         case 'define_word': {
           dispatch({ type: 'SET_DOT', dotState: 'thinking' });
           try {
-            const word = extractWordToDefine(line.text);
+            const requestedLanguage =
+              intentRes.target_language && intentRes.target_language !== 'unsupported'
+                ? intentRes.target_language
+                : undefined;
             const defRes = await postJson<DefineWordResponse>('/api/story/define-word', {
               session_id: sessionId,
-              word,
               utterance: line.text,
+              ...(requestedLanguage ? { target_language: requestedLanguage } : {}),
             });
             debugLog('[panna:define-word]', defRes);
             if (!isSessionActive(gen)) {
               return;
+            }
+            const activeLines = stateRef.current.finalLines;
+            const lineId = findWordLineId(
+              activeLines,
+              defRes.word,
+              defRes.sentence_id ?? null
+            );
+            if (defRes.word && defRes.meaning) {
+              dispatch({
+                type: 'SET_WORD_NOTE',
+                note: {
+                  word: defRes.word,
+                  meaning: defRes.meaning,
+                  language: defRes.explanation_language,
+                  sentenceId: defRes.sentence_id ?? null,
+                  lineId,
+                },
+              });
+              if (stateRef.current.view !== 'reading') {
+                dispatch({ type: 'SET_VIEW', view: 'reading' });
+              }
             }
             if (defRes.meaning) {
               await speakText(defRes.meaning, defRes.explanation_language, gen);
@@ -1205,6 +1398,37 @@ export function usePannaMachine(): UsePannaMachineResult {
           return;
         }
 
+        case 'create_page': {
+          // Start a fresh blank page while preserving the reader's explanation language.
+          cancelActiveSpeech();
+          storyHistoryRef.current = [];
+          for (const timer of fadeTimersRef.current.values()) {
+            window.clearTimeout(timer);
+          }
+          fadeTimersRef.current.clear();
+          try {
+            await postJson<unknown>('/api/story/reset', {
+              session_id: sessionId,
+              keep_language: true,
+            });
+          } catch (err) {
+            debugLog('[panna:reset:error]', err);
+          }
+          if (!isSessionActive(gen)) {
+            return;
+          }
+          setAppStateSync('READING', 'listening');
+          dispatch({ type: 'CREATE_PAGE' });
+          return;
+        }
+
+        case 'go_to_index': {
+          cancelActiveSpeech();
+          setAppStateSync('READING', 'listening');
+          dispatch({ type: 'OPEN_INDEX' });
+          return;
+        }
+
         case 'story':
           return;
       }
@@ -1217,7 +1441,10 @@ export function usePannaMachine(): UsePannaMachineResult {
       line: TranscriptLine,
       previousTwo: string[],
       activeAppState: AppStateName,
-      gen: number
+      gen: number,
+      detectedLanguage: string | null = null,
+      languageProbability: number | null = null,
+      recentContext: string[] = []
     ) => {
       if (!isSessionActive(gen)) {
         return;
@@ -1259,8 +1486,12 @@ export function usePannaMachine(): UsePannaMachineResult {
         session_id: sessionIdRef.current,
         current_sentence: line.text,
         previous_two_sentences: previousTwo,
+        ...(recentContext.length > 0 ? { recent_context: recentContext } : {}),
         pause_ms: line.pauseMs,
         app_state: activeAppState,
+        companion_name: companionNameRef.current,
+        ...(detectedLanguage ? { detected_language: detectedLanguage } : {}),
+        ...(languageProbability !== null ? { language_probability: languageProbability } : {}),
       };
 
       let intentRes: IntentResponse;
@@ -1282,6 +1513,13 @@ export function usePannaMachine(): UsePannaMachineResult {
           storyHistoryRef.current.push(line.text);
           dispatch({ type: 'MARK_LINE_STATUS', id: line.id, status: 'story' });
         }
+        dispatch({
+          type: 'SET_CONNECTION_NOTICE',
+          notice: formatWhisperError(
+            err,
+            'Voice command analysis temporarily unavailable — kept text on page.'
+          ),
+        });
         return;
       }
 
@@ -1396,7 +1634,16 @@ export function usePannaMachine(): UsePannaMachineResult {
             return;
           }
           const previousTwo = storyHistoryRef.current.slice(-2);
-          await classifyAndRoute(line, previousTwo, latestAppState, gen);
+          const recentContext = storyHistoryRef.current.slice(-3);
+          await classifyAndRoute(
+            line,
+            previousTwo,
+            latestAppState,
+            gen,
+            event.language_code ?? null,
+            event.language_probability ?? null,
+            recentContext
+          );
         });
         return;
       }
@@ -1570,14 +1817,22 @@ export function usePannaMachine(): UsePannaMachineResult {
     const saved = restoredRef.current ? null : loadChapterState();
     restoredRef.current = true;
 
-    if (saved && (saved.finalLines.length > 0 || saved.storyGraph.characters.length > 0)) {
-      const storyLines = storyLinesFromSaved(saved.finalLines);
+    if (
+      saved &&
+      (saved.pages.some((page) => page.lines.length > 0) ||
+        saved.storyGraph.characters.length > 0)
+    ) {
+      const activePage =
+        saved.pages.find((page) => page.id === saved.activePageId) ?? saved.pages[0];
+      const storyLines = storyLinesFromSaved(activePage?.lines ?? []);
       // Repopulate Prism context so the first utterances after reload see real history.
       storyHistoryRef.current = storyLines.map((line) => line.text);
       lockedOverridesRef.current = saved.lockedNameOverrides;
       dispatch({
         type: 'RESTORE_CHAPTER',
         finalLines: storyLines,
+        pages: saved.pages,
+        activePageId: saved.activePageId,
         storyGraph: saved.storyGraph,
         explanationLanguage: saved.explanationLanguage,
         lockedNameOverrides: saved.lockedNameOverrides,
@@ -1665,6 +1920,24 @@ export function usePannaMachine(): UsePannaMachineResult {
     }
   }, [audio, cancelActiveSpeech]);
 
+  const selectPage = useCallback((pageId: string) => {
+    cancelActiveSpeech();
+    appStateRef.current = 'READING';
+    dispatch({ type: 'SELECT_PAGE', pageId });
+  }, [cancelActiveSpeech]);
+
+  const createPage = useCallback(() => {
+    cancelActiveSpeech();
+    appStateRef.current = 'READING';
+    dispatch({ type: 'CREATE_PAGE' });
+  }, [cancelActiveSpeech]);
+
+  const openIndex = useCallback(() => {
+    cancelActiveSpeech();
+    appStateRef.current = 'READING';
+    dispatch({ type: 'OPEN_INDEX' });
+  }, [cancelActiveSpeech]);
+
   // Hidden Spacebar demo shortcut triggers `explain` immediately (no visible button).
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
@@ -1700,12 +1973,15 @@ export function usePannaMachine(): UsePannaMachineResult {
     appState: state.appState,
     explanationLanguage: state.explanationLanguage,
     finalLines: state.finalLines,
+    pages: state.pages,
+    activePageId: state.activePageId,
     partialText: state.partialText,
     storyGraph: state.storyGraph,
     focusedCharacterId: state.focusedCharacterId,
     focusedExplanation: state.focusedExplanation,
     connectionNotice: state.connectionNotice,
     evidenceLineId: state.evidenceLineId,
+    wordNote: state.wordNote,
     lockedNameOverrides: state.lockedNameOverrides,
     companionName: state.companionName,
     silenceMs: audio.silenceMs,
@@ -1716,5 +1992,8 @@ export function usePannaMachine(): UsePannaMachineResult {
     onFlyleafConfigured,
     openFlyleaf,
     cancelFlyleaf,
+    selectPage,
+    createPage,
+    openIndex,
   };
 }

@@ -97,7 +97,7 @@ Panna is a zero-button, voice-first web reading companion shaped like a single p
 
 ## 7. Key Components
 1. `BookCover`: Closed cover view; single click/tap opens book and unlocks browser `AudioContext` + mic permission.
-2. `BookIndex`: Printed Table of Contents showing preface hints, "New Chapter", and user's saved chapters.
+2. `PageIndex`: Printed Table of Contents showing each page's number, opening snippet (or "Blank page"), line count, and timestamp, with tap-to-open, "New page", and "Return to active page" actions.
 3. `PrintedPage`: Running prose of the active chapter with live interim transcript, fading request lines, and vermilion evidence wash during wrong Q&A answers.
 4. `StoryMapCanvas`: Custom SVG canvas with hand-drawn organic ink circles/connectors (seeded deterministic wobble so shapes never jitter across updates), edge labels (1–3 words), margin events list, and <=3-line summary block.
 5. `InkDot`: Single minimal state indicator (listening / thinking / speaking / paused / sleeping).

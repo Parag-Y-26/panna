@@ -5,6 +5,11 @@ export default defineConfig({
   plugins: [react()],
   test: {
     setupFiles: ['./src/test/setup.ts'],
+    environmentOptions: {
+      jsdom: {
+        url: 'http://localhost/',
+      },
+    },
   },
   server: {
     host: '127.0.0.1',

@@ -11,6 +11,10 @@
   --panna-rule: #b9ad9a;
   --panna-vermilion: #b54230;
   --panna-evidence-wash: rgba(181, 66, 48, 0.14);
+  --panna-word-highlight: rgba(214, 168, 79, 0.34);
+  --panna-sticky: #f6e7a8;
+  --panna-sticky-edge: #d9c57e;
+  --panna-sticky-tape: rgba(255, 250, 232, 0.72);
   --panna-uncertain-ink: #8c7e70;
   --panna-sleeping-dot: #7a7269;
 

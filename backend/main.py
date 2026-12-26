@@ -70,6 +70,7 @@ from schemas import (
     IntentResponse,
     KeytermsControl,
     PingControl,
+    SttConfigControl,
     RecallFeedbackRequest,
     RecallFeedbackResponse,
     RecallStartRequest,
@@ -662,6 +663,9 @@ async def post_intent(http_request: Request, request: IntentRequest) -> IntentRe
             model=current.sarvam_prism_model,
             client=_get_http_client(http_request),
             companion_name=request.companion_name,
+            detected_language=request.detected_language,
+            language_probability=request.language_probability,
+            recent_context=request.recent_context,
         )
     except SarvamApiError as exc:
         raise HTTPException(
@@ -1042,12 +1046,22 @@ async def post_define_word(http_request: Request, request: DefineWordRequest) ->
             client=http_client,
         )
 
+    if not (request.word or "").strip() and not (request.utterance or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "missing_word",
+                "message": "Provide a word or the reader utterance to define.",
+            },
+        )
+
     try:
         return await story_engine.define_word(
             session_id,
             llm_caller,
             word=request.word,
             utterance=request.utterance,
+            target_language=request.target_language,
             translate_fn=_translate_fallback,
             companion_name=request.companion_name,
         )
@@ -1241,6 +1255,8 @@ async def websocket_stt(websocket: WebSocket) -> None:
             emit_event=emit_to_browser,
             model=SARVAM_STT_MODEL,
             keyterms=initial_keyterms,
+            language_code=init_control.language_code,
+            mode=init_control.mode or "codemix",
         )
         active_stt_proxies.setdefault(session_id, set()).add(proxy)
 
@@ -1398,7 +1414,25 @@ async def _handle_control_message(
             )
             return
         ws_control_state["last_keyterms_update_at"] = now
-        await proxy.update_keyterms(control.keyterms)
+        await proxy.update_keyterms(control.keyterms, language_code=control.language_code)
+        return
+
+    if msg_type == "update_stt_config":
+        try:
+            config_control = SttConfigControl.model_validate(payload)
+        except ValidationError:
+            await _send_event(
+                websocket,
+                ErrorEvent(
+                    code="invalid_stt_config",
+                    message="update_stt_config accepts optional language_code and mode ('codemix' | 'transcribe').",
+                ),
+            )
+            return
+        await proxy.update_config(
+            language_code=config_control.language_code,
+            mode=config_control.mode,
+        )
         return
 
     await _send_event(

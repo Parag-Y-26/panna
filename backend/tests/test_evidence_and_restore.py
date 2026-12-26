@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from schemas import (
     LlmRecallFeedback,
     LlmStoryPatch,
+    SceneContext,
     StoryCharacter,
     StoryGraph,
     StoryRelationship,
@@ -191,3 +192,145 @@ def test_restore_endpoint_returns_state() -> None:
     body = response.json()
     assert body["paragraph_count"] == 1
     assert body["story_graph"]["characters"][0]["canonical_name"] == "Ravi"
+
+
+@pytest.mark.asyncio
+async def test_restore_session_preserves_phase3_provenance_and_scene_context() -> None:
+    engine = StoryEngine()
+    sid = "restore-provenance-0001"
+    graph = StoryGraph(
+        characters=[
+            StoryCharacter(
+                id="c1",
+                canonical_name="Ravi",
+                aliases=[],
+                uncertain=False,
+                short_bio="Guard",
+                scene_location="Old Gate",
+                evidence_sentence_ids=["s1"],
+            ),
+            StoryCharacter(
+                id="c2",
+                canonical_name="Meera",
+                aliases=[],
+                uncertain=False,
+                short_bio="Traveler",
+                scene_location="Well",
+                evidence_sentence_ids=["s2"],
+            ),
+        ],
+        relationships=[
+            StoryRelationship(
+                **{
+                    "from": "c1",
+                    "to": "c2",
+                    "label": "trusts",
+                    "status": "inferred",
+                    "confidence": 0.65,
+                    "basis": "shared secret note",
+                    "evidence_sentence_ids": ["s1", "s2"],
+                }
+            )
+        ],
+        events=["Ravi met Meera."],
+        summary_lines=["Ravi seems to trust Meera."],
+        scene_context=SceneContext(
+            location="Old Gate",
+            mood_or_time="Dusk",
+            key_objects=["brass key", "lantern"],
+        ),
+    )
+
+    state = await engine.restore_session(
+        sid,
+        explanation_language="en-IN",
+        read_paragraphs=["Ravi waited at the gate.", "Meera held a note."],
+        story_graph=graph,
+        locked_name_overrides={},
+        sentence_ids=["s1", "s2"],
+    )
+    assert state.story_graph.scene_context == graph.scene_context
+    chars = {c.id: c for c in state.story_graph.characters}
+    assert chars["c1"].scene_location == "Old Gate"
+    assert chars["c1"].evidence_sentence_ids == ["s1"]
+    assert chars["c2"].evidence_sentence_ids == ["s2"]
+    rel = state.story_graph.relationships[0]
+    assert rel.status == "inferred"
+    assert rel.confidence == 0.65
+    assert rel.basis == "shared secret note"
+    assert rel.evidence_sentence_ids == ["s1", "s2"]
+
+
+def test_restore_endpoint_preserves_scene_context_and_relationship_provenance() -> None:
+    client = TestClient(backend_main.app)
+    response = client.post(
+        "/api/story/restore",
+        json={
+            "session_id": "restore-http-p3-01",
+            "explanation_language": "en-IN",
+            "read_paragraphs": ["Ravi waited at the gate."],
+            "story_graph": {
+                "characters": [
+                    {
+                        "id": "c1",
+                        "canonical_name": "Ravi",
+                        "aliases": [],
+                        "uncertain": False,
+                        "short_bio": "Guard",
+                        "scene_location": "Old Gate",
+                        "evidence_sentence_ids": ["s1"],
+                    },
+                    {
+                        "id": "c2",
+                        "canonical_name": "Meera",
+                        "aliases": [],
+                        "uncertain": False,
+                        "short_bio": "Traveler",
+                        "scene_location": "Bridge",
+                        "evidence_sentence_ids": ["s1"],
+                    },
+                ],
+                "relationships": [
+                    {
+                        "from": "c1",
+                        "to": "c2",
+                        "label": "waits for",
+                        "status": "inferred",
+                        "confidence": 0.65,
+                        "basis": "watching the bridge",
+                        "evidence_sentence_ids": ["s1"],
+                    }
+                ],
+                "events": ["Ravi waited."],
+                "summary_lines": ["Ravi likely waits for Meera."],
+                "scene_context": {
+                    "location": "Old Gate",
+                    "mood_or_time": "Evening",
+                    "key_objects": ["lantern"],
+                },
+            },
+            "locked_name_overrides": {},
+            "sentence_ids": ["s1"],
+        },
+    )
+    assert response.status_code == 200
+    graph = response.json()["story_graph"]
+    assert graph["scene_context"] == {
+        "location": "Old Gate",
+        "mood_or_time": "Evening",
+        "key_objects": ["lantern"],
+    }
+    chars = {c["id"]: c for c in graph["characters"]}
+    assert chars["c1"]["scene_location"] == "Old Gate"
+    assert chars["c1"]["evidence_sentence_ids"] == ["s1"]
+    assert chars["c2"]["scene_location"] == "Bridge"
+    assert chars["c2"]["evidence_sentence_ids"] == ["s1"]
+    assert graph["relationships"][0] == {
+        "from": "c1",
+        "to": "c2",
+        "label": "waits for",
+        "status": "inferred",
+        "confidence": 0.65,
+        "basis": "watching the bridge",
+        "evidence_sentence_ids": ["s1"],
+    }

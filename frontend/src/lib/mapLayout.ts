@@ -1,4 +1,15 @@
-import type { StoryCharacter, StoryRelationship } from '../types/panna';
+import {
+  forceCollide,
+  forceLink,
+  forceManyBody,
+  forceSimulation,
+  forceX,
+  forceY,
+  type Force,
+  type SimulationLinkDatum,
+  type SimulationNodeDatum,
+} from 'd3-force';
+import type { RelationshipStatus, StoryCharacter, StoryRelationship } from '../types/panna';
 import { measureTextWidth } from './textWidth';
 import { measurePretextWidth } from './pretextLayout';
 
@@ -17,6 +28,7 @@ export interface PositionedNode {
   uncertain: boolean;
   shortBio: string;
   aliases: string[];
+  sceneLocation: string | null;
   cx: number;
   cy: number;
   radius: number;
@@ -33,6 +45,9 @@ export interface PositionedEdge {
   from: string;
   to: string;
   label: string;
+  status: RelationshipStatus;
+  confidence: number;
+  basis: string;
   path: string;
   labelX: number;
   labelY: number;
@@ -63,6 +78,31 @@ export interface LayoutOptions {
 const MAX_DISPLAY_CHARACTERS = 8;
 const MAX_LABEL_WORDS = 3;
 const VIEW_MARGIN = 22;
+const FORCE_SIM_TICKS = 80;
+const INFERRED_LABEL_PREFIX = '~ ';
+
+function normalizeSceneLocation(raw?: string | null): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeRelationshipStatus(raw?: RelationshipStatus): RelationshipStatus {
+  return raw === 'inferred' ? 'inferred' : 'explicit';
+}
+
+function normalizeConfidence(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return 1;
+  }
+  return Math.max(0, Math.min(1, raw));
+}
+
+function normalizeBasis(raw?: string): string {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
 
 function hashString(seed: string): number {
   let h = 2166136261;
@@ -420,7 +460,15 @@ export function computeStoryMapLayout(
 
   // Deduplicate parallel edges deterministically into stable pairs.
   const seenEdgePairs = new Set<string>();
-  const uniqueRels: Array<{ from: string; to: string; label: string; key: string }> = [];
+  const uniqueRels: Array<{
+    from: string;
+    to: string;
+    label: string;
+    key: string;
+    status: RelationshipStatus;
+    confidence: number;
+    basis: string;
+  }> = [];
   for (const rel of validRels) {
     const pairKey = [rel.from, rel.to].sort().join('--');
     const edgeKey = seenEdgePairs.has(pairKey) ? `${rel.from}->${rel.to}:${uniqueRels.length}` : `${rel.from}->${rel.to}`;
@@ -430,6 +478,9 @@ export function computeStoryMapLayout(
       to: rel.to,
       label: trimEdgeLabel(rel.label),
       key: edgeKey,
+      status: normalizeRelationshipStatus(rel.status),
+      confidence: normalizeConfidence(rel.confidence),
+      basis: normalizeBasis(rel.basis),
     });
   }
 
@@ -443,6 +494,7 @@ export function computeStoryMapLayout(
 
   interface WorkingNode {
     char: StoryCharacter;
+    sceneLocation: string | null;
     cx: number;
     cy: number;
     radius: number;
@@ -451,6 +503,60 @@ export function computeStoryMapLayout(
     anchor: AnchorPoint | null;
   }
 
+  interface ForceNode extends SimulationNodeDatum {
+    id: string;
+    sceneKey: string | null;
+    working: WorkingNode;
+  }
+
+  interface ForceEdge extends SimulationLinkDatum<ForceNode> {
+    status: RelationshipStatus;
+    confidence: number;
+  }
+
+  const createSceneClusterForce = (strength: number): Force<ForceNode, ForceEdge> => {
+    let nodes: ForceNode[] = [];
+    let groups: ForceNode[][] = [];
+
+    const force: Force<ForceNode, ForceEdge> = (alpha: number) => {
+      const k = strength * alpha;
+      for (const members of groups) {
+        let sumX = 0;
+        let sumY = 0;
+        for (const member of members) {
+          sumX += member.x ?? 0;
+          sumY += member.y ?? 0;
+        }
+        const meanX = sumX / members.length;
+        const meanY = sumY / members.length;
+        for (const member of members) {
+          member.vx = (member.vx ?? 0) + (meanX - (member.x ?? meanX)) * k;
+          member.vy = (member.vy ?? 0) + (meanY - (member.y ?? meanY)) * k;
+        }
+      }
+    };
+
+    force.initialize = (initializedNodes: ForceNode[]) => {
+      nodes = initializedNodes;
+      const byScene = new Map<string, ForceNode[]>();
+      for (const node of nodes) {
+        if (!node.sceneKey) {
+          continue;
+        }
+        const bucket = byScene.get(node.sceneKey);
+        if (bucket) {
+          bucket.push(node);
+        } else {
+          byScene.set(node.sceneKey, [node]);
+        }
+      }
+      groups = Array.from(byScene.values()).filter((bucket) => bucket.length >= 2);
+    };
+
+    return force;
+  };
+
+  const ellipse = ellipseGeometry(width, height, baseRadius, labelAllowanceBottom);
   const previousAnchors = options.previousAnchors;
   const hasPreviousAnchors =
     previousAnchors !== undefined &&
@@ -460,7 +566,6 @@ export function computeStoryMapLayout(
   // newly introduced characters into the largest open angular gaps around the ellipse.
   const warmSlots = new Map<string, { x: number; y: number }>();
   if (hasPreviousAnchors && previousAnchors) {
-    const ellipse = ellipseGeometry(width, height, baseRadius, labelAllowanceBottom);
     const returningAngles: number[] = [];
     for (const id of orderedIds) {
       const prev = previousAnchors[id];
@@ -488,6 +593,7 @@ export function computeStoryMapLayout(
 
   const working: WorkingNode[] = orderedIds.map((id, idx) => {
     const char = charById.get(id)!;
+    const sceneLocation = normalizeSceneLocation(char.scene_location);
     const labelLines = wrapCharacterName(char.canonical_name, maxCharsPerLine);
     const slot = warmSlots.get(id) ?? slots[idx];
     const anchor = hasPreviousAnchors && previousAnchors?.[id] ? previousAnchors[id] : null;
@@ -500,7 +606,16 @@ export function computeStoryMapLayout(
       labelLineHeight,
       char.uncertain
     );
-    return { char, cx: slot.x, cy: slot.y, radius: baseRadius, labelLines, bounds, anchor };
+    return {
+      char,
+      sceneLocation,
+      cx: slot.x,
+      cy: slot.y,
+      radius: baseRadius,
+      labelLines,
+      bounds,
+      anchor,
+    };
   });
 
   const refreshBounds = (node: WorkingNode) => {
@@ -532,9 +647,124 @@ export function computeStoryMapLayout(
     refreshBounds(node);
   };
 
-  // Iterative collision resolution between full node+name bounding boxes.
+  // Synchronous, deterministic d3-force simulation for 3+ characters (zero rAF jitter).
+  if (count >= 3) {
+    const simNodes: ForceNode[] = working.map((item) => ({
+      id: item.char.id,
+      sceneKey: item.sceneLocation ? item.sceneLocation.toLowerCase() : null,
+      working: item,
+      x: item.cx,
+      y: item.cy,
+      vx: 0,
+      vy: 0,
+    }));
+    const simNodeIds = new Set(simNodes.map((n) => n.id));
+    const simLinks: ForceEdge[] = uniqueRels
+      .filter((rel) => rel.from !== rel.to && simNodeIds.has(rel.from) && simNodeIds.has(rel.to))
+      .map((rel) => ({
+        source: rel.from,
+        target: rel.to,
+        status: rel.status,
+        confidence: rel.confidence,
+      }));
+
+    const clampSimNode = (node: ForceNode) => {
+      const halfW = node.working.bounds.width / 2;
+      const topOffset = node.working.radius + (node.working.char.uncertain ? 10 : 4);
+      const bottomOffset =
+        node.working.radius + 9 + node.working.labelLines.length * labelLineHeight;
+      const minX = VIEW_MARGIN + halfW;
+      const maxX = width - VIEW_MARGIN - halfW;
+      const minY = VIEW_MARGIN + topOffset;
+      const maxY = height - VIEW_MARGIN - bottomOffset;
+
+      const rawX = Number.isFinite(node.x) ? (node.x as number) : ellipse.cx;
+      const rawY = Number.isFinite(node.y) ? (node.y as number) : ellipse.cy;
+      const clampedX = minX <= maxX ? Math.max(minX, Math.min(maxX, rawX)) : width / 2;
+      const clampedY = minY <= maxY ? Math.max(minY, Math.min(maxY, rawY)) : height / 2;
+      if (clampedX !== rawX) {
+        node.vx = 0;
+      }
+      if (clampedY !== rawY) {
+        node.vy = 0;
+      }
+      node.x = clampedX;
+      node.y = clampedY;
+    };
+
+    const collidePadding = isCompact ? 14 : 22;
+    const linkForce = forceLink<ForceNode, ForceEdge>(simLinks)
+      .id((d) => d.id)
+      .distance((link) => {
+        if (link.status === 'explicit') {
+          return isCompact ? 156 : 228;
+        }
+        return isCompact ? 196 : 278;
+      })
+      .strength((link) => {
+        // Explicit links pull noticeably harder than inferred links.
+        const confidenceFactor = 0.75 + 0.25 * link.confidence;
+        return link.status === 'explicit'
+          ? 0.22 * confidenceFactor
+          : 0.06 * confidenceFactor;
+      });
+
+    const sim = forceSimulation<ForceNode, ForceEdge>(simNodes)
+      .stop()
+      .randomSource(makeRng(`sim:${orderedIds.join('|')}:${width}x${height}`))
+      .alpha(1)
+      .alphaDecay(1 - Math.pow(0.015, 1 / FORCE_SIM_TICKS))
+      .velocityDecay(0.45)
+      .force('link', linkForce)
+      .force(
+        'charge',
+        forceManyBody<ForceNode>()
+          .strength(isCompact ? -230 : -340)
+          .distanceMax(Math.max(width, height) * 0.8)
+      )
+      .force(
+        'collide',
+        forceCollide<ForceNode>()
+          .radius((d) =>
+            Math.min(
+              isCompact ? 90 : 122,
+              Math.max(d.working.bounds.width, d.working.bounds.height) / 2 * 0.9 + collidePadding
+            )
+          )
+          .strength(0.95)
+          .iterations(3)
+      )
+      .force('scene', createSceneClusterForce(0.24))
+      .force(
+        'x',
+        forceX<ForceNode>((d) => (d.working.anchor ? d.working.anchor.cx : ellipse.cx)).strength(
+          (d) => (d.working.anchor ? 0.34 : 0.05)
+        )
+      )
+      .force(
+        'y',
+        forceY<ForceNode>((d) => (d.working.anchor ? d.working.anchor.cy : ellipse.cy)).strength(
+          (d) => (d.working.anchor ? 0.34 : 0.05)
+        )
+      );
+
+    for (let tick = 0; tick < FORCE_SIM_TICKS; tick += 1) {
+      sim.tick();
+      for (const node of simNodes) {
+        clampSimNode(node);
+      }
+    }
+
+    for (const node of simNodes) {
+      node.working.cx = node.x ?? node.working.cx;
+      node.working.cy = node.y ?? node.working.cy;
+      clampNode(node.working);
+    }
+  }
+
+  // Post-simulation rectangular overlap resolution between full node+name bounding boxes.
   const nodePadding = isCompact ? 12 : 18;
-  const maxIterations = hasPreviousAnchors ? 32 : 60;
+  const maxIterations = hasPreviousAnchors ? 48 : 80;
   for (let iter = 0; iter < maxIterations; iter += 1) {
     let moved = false;
     for (let i = 0; i < working.length; i += 1) {
@@ -564,20 +794,20 @@ export function computeStoryMapLayout(
         moved = true;
       }
     }
-    // Gentle anchor-restoring pull on returning nodes so readers retain spatial memory.
-    if (hasPreviousAnchors) {
+    if (!moved) {
+      break;
+    }
+    // Gentle anchor-restoring pull during separation so returning nodes retain spatial memory.
+    if (hasPreviousAnchors && iter < maxIterations - 12) {
       for (const node of working) {
         if (node.anchor) {
-          node.cx += (node.anchor.cx - node.cx) * 0.12;
-          node.cy += (node.anchor.cy - node.cy) * 0.12;
+          node.cx += (node.anchor.cx - node.cx) * 0.08;
+          node.cy += (node.anchor.cy - node.cy) * 0.08;
           clampNode(node);
         }
       }
     }
     working.forEach(clampNode);
-    if (!moved) {
-      break;
-    }
   }
 
   const nodeById = new Map<string, WorkingNode>(working.map((n) => [n.char.id, n]));
@@ -587,6 +817,7 @@ export function computeStoryMapLayout(
     uncertain: node.char.uncertain,
     shortBio: node.char.short_bio,
     aliases: node.char.aliases,
+    sceneLocation: node.sceneLocation,
     cx: node.cx,
     cy: node.cy,
     radius: node.radius,
@@ -661,17 +892,37 @@ export function computeStoryMapLayout(
       Math.min(height - VIEW_MARGIN, midY + ny * ctrlOffset)
     );
 
+    const renderedLabel =
+      rel.status === 'inferred' ? `${INFERRED_LABEL_PREFIX}${rel.label}` : rel.label;
     const labelWidth = Math.min(
       isCompact ? 118 : 148,
-      Math.max(40, measurePretextWidth(rel.label, `${edgeLabelFontSize}px serif`, edgeLabelFontSize) + 12)
+      Math.max(40, measurePretextWidth(renderedLabel, `${edgeLabelFontSize}px serif`, edgeLabelFontSize) + 12)
     );
     const labelHeight = edgeLabelFontSize + 8;
 
-    // Score candidate label anchors along the curve and subtle perpendicular offsets.
-    const tCandidates = [0.5, 0.36, 0.64, 0.28, 0.72, 0.43, 0.57];
-    const perpCandidates = [0, 14, -14, 28, -28, 42, -42];
+    // Score candidate label anchors along the curve and perpendicular offsets.
+    const tCandidates = [0.5, 0.36, 0.64, 0.28, 0.72, 0.43, 0.57, 0.2, 0.8];
+    const perpCandidates = [0, 14, -14, 28, -28, 42, -42, 58, -58, 76, -76, 96, -96];
+
+    const scoreCandidate = (lx: number, ly: number, distPenalty: number): { score: number; box: RectBox; overlaps: number } => {
+      const box: RectBox = {
+        x: lx - labelWidth / 2,
+        y: ly - labelHeight / 2,
+        width: labelWidth,
+        height: labelHeight,
+      };
+      let overlaps = 0;
+      for (const node of working) {
+        overlaps += overlapArea(box, node.bounds, 5) * 28;
+      }
+      for (const placed of placedLabelBoxes) {
+        overlaps += overlapArea(box, placed, 4) * 34;
+      }
+      return { score: distPenalty + overlaps, box, overlaps };
+    };
 
     let bestScore = Number.POSITIVE_INFINITY;
+    let bestOverlaps = Number.POSITIVE_INFINITY;
     let bestBox: RectBox = {
       x: midX - labelWidth / 2,
       y: midY - labelHeight / 2,
@@ -681,36 +932,48 @@ export function computeStoryMapLayout(
     let bestLx = midX;
     let bestLy = midY;
 
+    const considerCandidate = (lx: number, ly: number, distPenalty: number) => {
+      const cx = Math.max(
+        VIEW_MARGIN + labelWidth / 2,
+        Math.min(width - VIEW_MARGIN - labelWidth / 2, lx)
+      );
+      const cy = Math.max(
+        VIEW_MARGIN + labelHeight / 2,
+        Math.min(height - VIEW_MARGIN - labelHeight / 2, ly)
+      );
+      const candidate = scoreCandidate(cx, cy, distPenalty);
+      if (candidate.score < bestScore) {
+        bestScore = candidate.score;
+        bestOverlaps = candidate.overlaps;
+        bestBox = candidate.box;
+        bestLx = cx;
+        bestLy = cy;
+      }
+    };
+
     for (const t of tCandidates) {
       const anchor = evalBezier(t, startX, startY, ctrlX, ctrlY, endX, endY);
       for (const perp of perpCandidates) {
-        const lx = Math.max(
-          VIEW_MARGIN + labelWidth / 2,
-          Math.min(width - VIEW_MARGIN - labelWidth / 2, anchor.x + nx * perp)
+        considerCandidate(
+          anchor.x + nx * perp,
+          anchor.y + ny * perp,
+          Math.abs(t - 0.5) * 320 + Math.abs(perp) * 1.6
         );
-        const ly = Math.max(
-          VIEW_MARGIN + labelHeight / 2,
-          Math.min(height - VIEW_MARGIN - labelHeight / 2, anchor.y + ny * perp)
-        );
-        const box: RectBox = {
-          x: lx - labelWidth / 2,
-          y: ly - labelHeight / 2,
-          width: labelWidth,
-          height: labelHeight,
-        };
+      }
+    }
 
-        let score = Math.abs(t - 0.5) * 320 + Math.abs(perp) * 1.6;
-        for (const node of working) {
-          score += overlapArea(box, node.bounds, 5) * 28;
-        }
-        for (const placed of placedLabelBoxes) {
-          score += overlapArea(box, placed, 4) * 34;
-        }
-        if (score < bestScore) {
-          bestScore = score;
-          bestBox = box;
-          bestLx = lx;
-          bestLy = ly;
+    // Fallback viewport scan if crowded nodes/clusters still overlap every curve-adjacent slot.
+    if (bestOverlaps > 0) {
+      const stepX = isCompact ? 20 : 28;
+      const stepY = isCompact ? 18 : 22;
+      const minX = VIEW_MARGIN + labelWidth / 2;
+      const maxX = width - VIEW_MARGIN - labelWidth / 2;
+      const minY = VIEW_MARGIN + labelHeight / 2;
+      const maxY = height - VIEW_MARGIN - labelHeight / 2;
+      for (let gy = minY; gy <= maxY; gy += stepY) {
+        for (let gx = minX; gx <= maxX; gx += stepX) {
+          const dist = Math.hypot(gx - midX, gy - midY);
+          considerCandidate(gx, gy, 500 + dist * 2);
         }
       }
     }
@@ -721,6 +984,9 @@ export function computeStoryMapLayout(
       from: rel.from,
       to: rel.to,
       label: rel.label,
+      status: rel.status,
+      confidence: rel.confidence,
+      basis: rel.basis,
       path: `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${endX.toFixed(1)} ${endY.toFixed(1)}`,
       labelX: bestLx,
       labelY: bestLy,

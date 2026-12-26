@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { computeStoryMapLayout, collectNewElementKeys, type AnchorPoint } from '../lib/mapLayout';
+import { toHtmlLang } from '../lib/languageCodes';
 import type { DotState, ExplanationLanguage, StoryGraph } from '../types/panna';
 
 const LANGUAGE_TITLES: Record<ExplanationLanguage, string> = {
@@ -43,6 +44,31 @@ function useCompactViewport(): boolean {
   }, []);
 
   return compact;
+}
+
+function formatSceneContextLine(sceneContext?: StoryGraph['scene_context']): string {
+  if (!sceneContext) {
+    return '';
+  }
+  const parts: string[] = [];
+  const location = typeof sceneContext.location === 'string' ? sceneContext.location.trim() : '';
+  if (location) {
+    parts.push(location);
+  }
+  const moodOrTime =
+    typeof sceneContext.mood_or_time === 'string' ? sceneContext.mood_or_time.trim() : '';
+  if (moodOrTime) {
+    parts.push(moodOrTime);
+  }
+  if (Array.isArray(sceneContext.key_objects)) {
+    for (const item of sceneContext.key_objects) {
+      const trimmed = typeof item === 'string' ? item.trim() : '';
+      if (trimmed) {
+        parts.push(trimmed);
+      }
+    }
+  }
+  return parts.join(' · ');
 }
 
 export function StoryMap({
@@ -159,6 +185,7 @@ export function StoryMap({
   }, [layout.nodes, layout.edges]);
 
   const archivedCount = storyGraph.archived_character_count ?? 0;
+  const sceneContextLine = formatSceneContextLine(storyGraph.scene_context);
 
   return (
     <main
@@ -195,8 +222,13 @@ export function StoryMap({
         <header className="story-map__heading">
           <span className="story-map__title">{mapHeading}</span>
         </header>
+        {sceneContextLine ? (
+          <p className="story-map__scene-context" lang={toHtmlLang(explanationLanguage)}>
+            {sceneContextLine}
+          </p>
+        ) : null}
 
-        <div className="story-map__body" lang={explanationLanguage}>
+        <div className="story-map__body" lang={toHtmlLang(explanationLanguage)}>
           <section className="story-map__canvas-wrap" aria-label="Characters and relationships">
             {layout.nodes.length === 0 ? (
               <p className="story-map__empty">
@@ -223,6 +255,18 @@ export function StoryMap({
                     <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#1E1A16" strokeOpacity="0.55" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
                   </marker>
                   <marker
+                    id="panna-ink-arrow-inferred"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="7"
+                    markerHeight="7"
+                    orient="auto-start-reverse"
+                    markerUnits="strokeWidth"
+                  >
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#1E1A16" strokeOpacity="0.45" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </marker>
+                  <marker
                     id="panna-ink-arrow-focus"
                     viewBox="0 0 10 10"
                     refX="8"
@@ -240,36 +284,50 @@ export function StoryMap({
                   {layout.edges.map((edge) => {
                     const isConnected =
                       !activeFocusId || edge.from === activeFocusId || edge.to === activeFocusId;
+                    const isFocusedEdge = Boolean(activeFocusId) && isConnected;
+                    const isInferred = edge.status === 'inferred';
                     const isFresh = freshKeys.has(`edge:${edge.key}`);
+                    const displayLabel = isInferred ? `~ ${edge.label}` : edge.label;
+                    const edgeTitle = edge.basis || (isInferred ? 'Inferred from reading' : '');
+                    const edgeClasses = [
+                      'story-map__edge',
+                      isInferred ? 'story-map__edge--inferred' : '',
+                      activeFocusId
+                        ? isConnected
+                          ? 'story-map__edge--spotlight'
+                          : 'story-map__edge--dim'
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ');
+                    const pathClass = isFresh
+                      ? isInferred
+                        ? 'story-map__ink-fade'
+                        : 'story-map__ink-draw'
+                      : undefined;
+
                     return (
-                      <g
-                        key={edge.key}
-                        className={
-                          activeFocusId
-                            ? isConnected
-                              ? 'story-map__edge story-map__edge--spotlight'
-                              : 'story-map__edge story-map__edge--dim'
-                            : 'story-map__edge'
-                        }
-                      >
+                      <g key={edge.key} className={edgeClasses}>
+                        {edgeTitle ? <title>{edgeTitle}</title> : null}
                         <path
                           d={edge.path}
                           fill="none"
-                          stroke={
-                            activeFocusId && isConnected
-                              ? 'var(--panna-vermilion)'
-                              : 'var(--panna-ink)'
-                          }
-                          strokeWidth={activeFocusId && isConnected ? 1.85 : 1.35}
+                          stroke={isFocusedEdge ? 'var(--panna-vermilion)' : 'var(--panna-ink)'}
+                          strokeWidth={isFocusedEdge ? 1.85 : 1.35}
                           strokeLinecap="round"
-                          strokeOpacity={activeFocusId && isConnected ? 0.85 : 0.62}
-                          markerEnd={
-                            activeFocusId && isConnected
-                              ? 'url(#panna-ink-arrow-focus)'
-                              : 'url(#panna-ink-arrow)'
+                          strokeDasharray={isInferred ? '5 4' : undefined}
+                          strokeOpacity={
+                            isFocusedEdge ? (isInferred ? 0.68 : 0.85) : isInferred ? 0.42 : 0.62
                           }
-                          pathLength={isFresh ? 1 : undefined}
-                          className={isFresh ? 'story-map__ink-draw' : undefined}
+                          markerEnd={
+                            isFocusedEdge
+                              ? 'url(#panna-ink-arrow-focus)'
+                              : isInferred
+                                ? 'url(#panna-ink-arrow-inferred)'
+                                : 'url(#panna-ink-arrow)'
+                          }
+                          pathLength={isFresh && !isInferred ? 1 : undefined}
+                          className={pathClass}
                         />
                         <rect
                           x={edge.labelBox.x}
@@ -287,13 +345,11 @@ export function StoryMap({
                           dominantBaseline="central"
                           fontSize={edge.labelFontSize}
                           fill={
-                            activeFocusId && isConnected
-                              ? 'var(--panna-vermilion)'
-                              : 'var(--panna-muted)'
+                            isFocusedEdge ? 'var(--panna-vermilion)' : 'var(--panna-muted)'
                           }
                           className="story-map__edge-label"
                         >
-                          {edge.label}
+                          {displayLabel}
                         </text>
                       </g>
                     );
@@ -428,6 +484,12 @@ export function StoryMap({
               <p className="story-map__spotlight-name">
                 {focusedNode.canonicalName}
                 {focusedNode.uncertain ? ' ?' : ''}
+                {focusedNode.sceneLocation ? (
+                  <span className="story-map__spotlight-location">
+                    {' · '}
+                    {focusedNode.sceneLocation}
+                  </span>
+                ) : null}
               </p>
               <p className="story-map__spotlight-bio">
                 {focusedExplanation || focusedNode.shortBio}
